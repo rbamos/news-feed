@@ -1,0 +1,15 @@
+news-feed: collects news, has agents read and follow up on it, and sends a digest.
+
+Usage: news-feed [--config PATH] <command> [--dry-run]
+
+Commands:
+  collect        Fetch feeds and APIs into the local database
+  topics         Check tracked topics that are due
+  digest         Write and send the digest, with pending topic updates
+  run            collect, then topics, then digest
+  check-config   Validate the config and print a summary (no secrets)
+
+Options:
+  --config PATH  Config file. Default: $NEWS_FEED_CONFIG, the systemd credential
+                 "config", or ~/.config/news-feed/config.toml
+  --dry-run      Print the digest instead of sending it, and record nothing

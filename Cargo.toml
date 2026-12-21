@@ -1,0 +1,29 @@
+[package]
+name = "news-feed"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Collects news, has agents follow up on it, and sends a digest"
+repository = "https://github.com/rbamos/news-feed"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+feed-rs = "3.1.0"
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "json"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+scraper = "0.29.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "time"] }
+toml = "1.2.3"
+url = "2.5.9"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+# Arithmetic overflow panics instead of wrapping, in release builds too.
+overflow-checks = true

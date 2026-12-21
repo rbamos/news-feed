@@ -1,0 +1,123 @@
+# news-feed
+
+Collects news on a schedule, has LLM agents read it and search the web for
+follow-ups, tracks topics you care about, and sends you a digest by email
+and/or Discord. Built to keep its attack surface small.
+
+## What it does
+
+1. **Collect.** Fetches RSS/Atom feeds and the Guardian's content API into a
+   local SQLite database with full-text search. Plain code decides what is
+   fetched; no model is involved.
+2. **Track topics.** For each `[[topics]]` entry that is due (say, "new
+   season of a show"), an agent searches the web with Kagi and reports only if
+   something changed since its last check. It keeps short notes between checks.
+3. **Digest.** An agent reads the articles collected since the last digest,
+   ranks them against your interests, searches the web for follow-ups on the
+   important stories, and writes the digest.
+4. **Deliver.** By email (SMTP) and/or a Discord webhook. Topic updates are
+   included in the next digest.
+
+Agents run on any OpenAI-compatible chat API with tool calling (DeepInfra by
+default). Web search and page reading go through the Kagi API.
+
+## Security model
+
+- **No listening services.** Everything is outbound: feeds, APIs, SMTP and
+  the webhook. Nothing on the machine accepts connections.
+- **Agents can only read.** The agent tools are `search_articles`,
+  `get_article`, `web_search`, `read_web_page` and a final submit tool. None
+  can write files, run commands or contact anyone. Turns, tool calls per turn,
+  searches and page reads all have hard limits.
+- **The model never handles a URL.** Web search results are stored and
+  returned to the model as ids. `read_web_page` takes an id, and only one
+  returned by a search in the same run. Pages are fetched and turned into
+  markdown by Kagi, not on this machine. An instruction hidden in an article
+  cannot make the agent send data to an attacker's address, because the agent
+  cannot build one.
+- **Links come from our records, not from the model.** The digest cites
+  article ids, and links are filled in from the database. Model text has
+  anything URL-like removed and is escaped for HTML and Discord markdown.
+  Discord mentions and link previews are turned off.
+- **Untrusted input is parsed defensively.** Collection fetches only `https`
+  URLs on an allowlist built from the config, and checks every redirect
+  against it. Responses have a size cap. Feeds are parsed by `feed-rs`
+  (quick-xml), which never resolves external entities. HTML is reduced to
+  text and never rendered. Search queries from the model are reduced to
+  quoted keywords before they reach SQLite.
+- **Secrets stay out of the repo and the logs.** The repository is public.
+  The config file holds every key and lives outside it: the program refuses a
+  config inside a git checkout or readable by other users. Secret values are
+  redacted in debug output, and URLs (which can carry keys) are kept out of
+  error messages.
+- **Every agent run is auditable.** Full transcripts are saved
+  (owner-only) in the data directory, under `transcripts/`.
+- **Supply chain.** Pure-Rust TLS (rustls) everywhere, with no OpenSSL.
+  Dependencies are pinned in `Cargo.lock`. CI runs `cargo deny` for RustSec
+  advisories, licenses and sources, weekly as well as on every change. GitHub
+  Actions are pinned to commit SHAs.
+- **Hardened service.** The systemd unit in `deploy/` runs as a throwaway
+  user with no capabilities. It gets the config as a systemd credential, can
+  write only its state directory, and is blocked from link-local addresses
+  (cloud metadata). `systemd-analyze security` rates it 1.1 on a 0-to-10 scale
+  where lower is safer.
+
+Remaining risk is mostly prompt injection that skews what the digest
+*says*: an article could try to talk the model into a misleading summary.
+Digests cite their sources so you can check them.
+
+## Setup
+
+Requires Rust (stable) and a C compiler (for the bundled SQLite and aws-lc).
+
+```sh
+cargo build --release
+
+install -d -m 700 ~/.config/news-feed
+install -m 600 config.example.toml ~/.config/news-feed/config.toml
+$EDITOR ~/.config/news-feed/config.toml   # keys, interests, topics, feeds, delivery
+
+./target/release/news-feed check-config
+./target/release/news-feed collect
+./target/release/news-feed digest --dry-run   # prints instead of sending
+```
+
+Keys you need:
+
+- **DeepInfra** API key ([deepinfra.com](https://deepinfra.com)). Pick a model
+  that supports tool calling.
+- **Kagi** API key ([kagi.com/api/keys](https://kagi.com/api/keys)), for web
+  search and topic tracking. Restrict it to your server's IP if you can.
+- Optional: **Guardian** Open Platform key (free), SMTP credentials (use an
+  app password that can only send), a Discord webhook URL.
+
+## Commands
+
+```
+news-feed [--config PATH] <command> [--dry-run]
+
+collect        Fetch feeds and APIs into the local database
+topics         Check tracked topics that are due
+digest         Write and send the digest, with pending topic updates
+run            collect, then topics, then digest
+check-config   Validate the config and print a summary (no secrets)
+```
+
+## Running on a schedule
+
+See `deploy/news-feed.service` and `deploy/news-feed.timer` for a hardened
+systemd setup that runs twice a day.
+
+## Sources
+
+Some sites block automated access (NYT and Bloomberg pages, the Guardian's
+site, ISW). news-feed does not try to get around that: it uses their RSS
+feeds, the Guardian's official API, and (planned) their email newsletters.
+It identifies itself honestly in its User-Agent.
+
+## Development
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo deny check
+```

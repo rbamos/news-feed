@@ -1,0 +1,91 @@
+# news-feed configuration: EXAMPLE ONLY.
+#
+# Copy this OUTSIDE the repository and fill it in:
+#
+#   install -d -m 700 ~/.config/news-feed
+#   install -m 600 config.example.toml ~/.config/news-feed/config.toml
+#
+# news-feed refuses to start if the config is readable by other users or lives
+# inside a git checkout, so a filled-in copy cannot end up in this public repo.
+
+[llm]
+# Any OpenAI-compatible chat completions API; DeepInfra by default.
+# base_url = "https://api.deepinfra.com/v1/openai"
+api_key = "YOUR_DEEPINFRA_API_KEY"
+# Must support tool calling. See https://deepinfra.com/models
+model = "deepseek-ai/DeepSeek-V4.1-Flash"
+# max_turns = 16          # hard limit on agent turns per run
+# max_tokens = 8000       # per model reply
+# temperature = 0.3
+
+[kagi]
+# Web search and page reading for the agents. Leave this section out and the
+# agents only see collected articles (and topic tracking is unavailable).
+# Consider restricting the key to this machine's IP in Kagi's API settings.
+api_key = "YOUR_KAGI_API_KEY"
+# max_searches = 10       # per agent run; Kagi bills per search
+# max_reads = 6           # pages read through Kagi's extract API, per agent run
+
+[digest]
+# Most important first. The agent ranks and follows up on stories using these.
+interests = [
+    "Surveillance technology, data brokers and privacy",
+    "The war in Ukraine: front-line changes and negotiations",
+    "Climbing: access, land management, notable ascents",
+]
+# lookback_hours = 36     # how far back "new since last digest" may reach
+# max_items = 15
+
+# Topics to track. When one is due, an agent searches the web and reports only
+# if something changed since its last check. Requires [kagi].
+[[topics]]
+name = "Example Show, season 3"
+instructions = "Tell me when a release date is announced, a trailer comes out, or it premieres."
+every_hours = 168
+
+[[feeds]]
+name = "404 Media"
+url = "https://www.404media.co/rss/"
+
+[[feeds]]
+name = "Climbing"
+url = "https://www.climbing.com/feed/"
+# The feed carries teasers, so fetch article pages for the full text.
+full_text = true
+# Climbing.com bounces requests through its parent company's login check.
+article_hosts = ["accounts.outsideonline.com"]
+
+[[feeds]]
+name = "New York Times"
+url = "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml"
+
+[[feeds]]
+name = "Bloomberg Markets"
+url = "https://www.bloomberg.com/feeds/markets/news.rss"
+
+# Free key: https://open-platform.theguardian.com/access/
+# [guardian]
+# api_key = "YOUR_GUARDIAN_API_KEY"
+# sections = ["world", "technology", "environment"]
+
+# Delivery. With neither configured, the digest is printed to stdout.
+# [delivery.email]
+# smtp_host = "smtp.example.com"
+# smtp_port = 465
+# tls = "implicit"        # or "starttls" (port 587); TLS is always required
+# username = "digest@example.com"
+# password = "AN_APP_PASSWORD_FOR_SMTP_ONLY"
+# from = "News digest <digest@example.com>"
+# to = "you@example.com"
+
+# [delivery.discord]
+# webhook_url = "https://discord.com/api/webhooks/..."
+
+# [storage]
+# database = "/path/to/articles.db"   # default: ~/.local/share/news-feed/articles.db
+# retention_days = 30
+
+# [http]
+# user_agent = "..."      # default identifies news-feed honestly; do not imitate a browser
+# max_response_bytes = 5242880
+# timeout_secs = 30

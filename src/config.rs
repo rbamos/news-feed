@@ -1,0 +1,453 @@
+//! Configuration loading.
+//!
+//! The repository is public, so nothing secret or personal lives in it. The
+//! config file (with API keys, SMTP password, webhook URL and your interests)
+//! lives outside the repo, and loading refuses a file that is readable by other
+//! users or that sits inside a git checkout.
+
+use std::fmt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+/// A string that never appears in `Debug` or `Display` output.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub storage: Storage,
+    #[serde(default)]
+    pub http: Http,
+    pub llm: Llm,
+    #[serde(default)]
+    pub feeds: Vec<Feed>,
+    pub guardian: Option<Guardian>,
+    /// Web search for the agents. Without it, agents only see collected articles.
+    pub kagi: Option<Kagi>,
+    pub digest: Digest,
+    #[serde(default)]
+    pub topics: Vec<Topic>,
+    #[serde(default)]
+    pub delivery: Delivery,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Storage {
+    /// SQLite database path. Defaults to `$XDG_DATA_HOME/news-feed/articles.db`,
+    /// or `$STATE_DIRECTORY/articles.db` under systemd.
+    pub database: Option<PathBuf>,
+    /// Articles older than this are deleted after each collection.
+    pub retention_days: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Http {
+    /// Sent with every request. Identify the client honestly; do not imitate a browser.
+    #[serde(default = "default_user_agent")]
+    pub user_agent: String,
+    #[serde(default = "default_max_bytes")]
+    pub max_response_bytes: usize,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+}
+
+impl Default for Http {
+    fn default() -> Self {
+        Http {
+            user_agent: default_user_agent(),
+            max_response_bytes: default_max_bytes(),
+            timeout_secs: default_timeout(),
+        }
+    }
+}
+
+fn default_user_agent() -> String {
+    concat!(
+        "news-feed/",
+        env!("CARGO_PKG_VERSION"),
+        " (personal feed reader; +https://github.com/rbamos/news-feed)"
+    )
+    .to_string()
+}
+fn default_max_bytes() -> usize {
+    5 * 1024 * 1024
+}
+fn default_timeout() -> u64 {
+    30
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Llm {
+    /// OpenAI-compatible base URL (DeepInfra by default).
+    #[serde(default = "default_llm_base")]
+    pub base_url: String,
+    pub api_key: Secret,
+    /// Model id, e.g. "deepseek-ai/DeepSeek-V4.1-Flash". Must support tool calling.
+    pub model: String,
+    #[serde(default = "default_max_turns")]
+    pub max_turns: u32,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    pub temperature: Option<f32>,
+}
+
+fn default_llm_base() -> String {
+    "https://api.deepinfra.com/v1/openai".to_string()
+}
+fn default_max_turns() -> u32 {
+    16
+}
+fn default_max_tokens() -> u32 {
+    8000
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Feed {
+    pub name: String,
+    pub url: String,
+    /// Fetch each new article's page for full text, when the feed carries only a teaser.
+    #[serde(default)]
+    pub full_text: bool,
+    /// Hosts article pages may be fetched from. Defaults to the feed's own host.
+    #[serde(default)]
+    pub article_hosts: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Guardian {
+    pub api_key: Secret,
+    /// Guardian section ids, e.g. ["world", "technology"].
+    pub sections: Vec<String>,
+    #[serde(default = "default_page_size")]
+    pub page_size: u32,
+}
+
+fn default_page_size() -> u32 {
+    30
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kagi {
+    pub api_key: Secret,
+    /// Searches one agent run may make (Kagi bills per search).
+    #[serde(default = "default_searches")]
+    pub max_searches: u32,
+    /// Pages one agent run may read through Kagi's extract API (billed per page).
+    #[serde(default = "default_reads")]
+    pub max_reads: u32,
+}
+
+fn default_searches() -> u32 {
+    10
+}
+fn default_reads() -> u32 {
+    6
+}
+
+/// Something to check on a schedule, such as "new season of a TV show".
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Topic {
+    pub name: String,
+    /// What counts as news for this topic, in plain words.
+    pub instructions: String,
+    /// How often to check.
+    #[serde(default = "default_every")]
+    pub every_hours: u32,
+}
+
+fn default_every() -> u32 {
+    168
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Digest {
+    /// What you care about, most important first. The agent ranks stories against these.
+    pub interests: Vec<String>,
+    /// Upper bound on how far back "new since the last digest" reaches.
+    #[serde(default = "default_lookback")]
+    pub lookback_hours: u32,
+    #[serde(default = "default_max_items")]
+    pub max_items: u32,
+}
+
+fn default_lookback() -> u32 {
+    36
+}
+fn default_max_items() -> u32 {
+    15
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Delivery {
+    pub email: Option<Email>,
+    pub discord: Option<Discord>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SmtpTls {
+    /// TLS from the first byte (usually port 465).
+    #[default]
+    Implicit,
+    /// STARTTLS upgrade (usually port 587). Required, never optional.
+    Starttls,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Email {
+    pub smtp_host: String,
+    pub smtp_port: Option<u16>,
+    #[serde(default)]
+    pub tls: SmtpTls,
+    pub username: String,
+    pub password: Secret,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Discord {
+    pub webhook_url: Secret,
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Config> {
+        let config: Config = toml::from_str(text).context("config file is not valid")?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        require_https(&self.llm.base_url, "llm.base_url")?;
+        for feed in &self.feeds {
+            require_https(&feed.url, &format!("feed {:?}", feed.name))?;
+        }
+        if let Some(discord) = &self.delivery.discord {
+            let url = url::Url::parse(discord.webhook_url.expose())
+                .map_err(|_| anyhow::anyhow!("delivery.discord.webhook_url is not a URL"))?;
+            let host = url.host_str().unwrap_or_default();
+            if url.scheme() != "https" || !(host == "discord.com" || host == "discordapp.com") {
+                bail!("delivery.discord.webhook_url must be an https://discord.com webhook");
+            }
+        }
+        if !self.topics.is_empty() && self.kagi.is_none() {
+            bail!("[[topics]] need a [kagi] section: topic checks search the web");
+        }
+        let mut names = std::collections::HashSet::new();
+        for topic in &self.topics {
+            if !names.insert(topic.name.as_str()) {
+                bail!("topic {:?} is listed twice", topic.name);
+            }
+        }
+        if self.digest.interests.is_empty() {
+            bail!("digest.interests must list at least one topic");
+        }
+        Ok(())
+    }
+
+    pub fn database_path(&self) -> Result<PathBuf> {
+        if let Some(path) = &self.storage.database {
+            return Ok(path.clone());
+        }
+        if let Some(dir) = std::env::var_os("STATE_DIRECTORY") {
+            return Ok(PathBuf::from(dir).join("articles.db"));
+        }
+        let base = match std::env::var_os("XDG_DATA_HOME") {
+            Some(dir) => PathBuf::from(dir),
+            None => home()?.join(".local/share"),
+        };
+        Ok(base.join("news-feed/articles.db"))
+    }
+}
+
+fn require_https(raw: &str, what: &str) -> Result<()> {
+    match url::Url::parse(raw) {
+        Ok(url) if url.scheme() == "https" && url.host_str().is_some() => Ok(()),
+        _ => bail!("{what}: URL must be https"),
+    }
+}
+
+fn home() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME is not set")
+}
+
+/// Where the config comes from, in order: `--config`, `$NEWS_FEED_CONFIG`,
+/// a systemd credential named `config`, then `$XDG_CONFIG_HOME/news-feed/config.toml`.
+pub fn locate(explicit: Option<PathBuf>) -> Result<(PathBuf, bool)> {
+    if let Some(path) = explicit {
+        return Ok((path, false));
+    }
+    if let Some(path) = std::env::var_os("NEWS_FEED_CONFIG") {
+        return Ok((PathBuf::from(path), false));
+    }
+    if let Some(dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
+        let path = PathBuf::from(dir).join("config");
+        if path.exists() {
+            // systemd owns this directory and its permissions.
+            return Ok((path, true));
+        }
+    }
+    let base = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => home()?.join(".config"),
+    };
+    Ok((base.join("news-feed/config.toml"), false))
+}
+
+pub fn load(explicit: Option<PathBuf>) -> Result<Config> {
+    let (path, managed) = locate(explicit)?;
+    if !managed {
+        check_file_is_private(&path)?;
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read config {}", path.display()))?;
+    Config::parse(&text).with_context(|| format!("in {}", path.display()))
+}
+
+/// Refuses a config that other users can read, that someone else owns, or that
+/// lives inside a git work tree (where it could be committed to the public repo).
+pub fn check_file_is_private(path: &Path) -> Result<()> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("cannot read config {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("config {} is not a regular file", path.display());
+    }
+    if meta.mode() & 0o077 != 0 {
+        bail!(
+            "config {} is readable by other users; run: chmod 600 {}",
+            path.display(),
+            path.display()
+        );
+    }
+    let my_uid = std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .context("cannot determine current user")?;
+    if meta.uid() != my_uid {
+        bail!("config {} is owned by another user", path.display());
+    }
+    let absolute = std::fs::canonicalize(path)?;
+    if let Some(repo) = enclosing_git_dir(&absolute) {
+        bail!(
+            "config {} is inside the git work tree {}; keep it outside the repository \
+             (default: ~/.config/news-feed/config.toml)",
+            path.display(),
+            repo.display()
+        );
+    }
+    Ok(())
+}
+
+fn enclosing_git_dir(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const MINIMAL: &str = r#"
+        [llm]
+        api_key = "sk-test-123"
+        model = "some/model"
+
+        [digest]
+        interests = ["climbing"]
+    "#;
+
+    #[test]
+    fn example_config_parses() {
+        let config = Config::parse(include_str!("../config.example.toml")).unwrap();
+        assert!(config.kagi.is_some());
+        assert!(!config.topics.is_empty());
+    }
+
+    #[test]
+    fn topics_require_kagi() {
+        let text = format!("{MINIMAL}\n[[topics]]\nname = \"x\"\ninstructions = \"y\"\n");
+        let err = Config::parse(&text).unwrap_err().to_string();
+        assert!(err.contains("kagi"), "{err}");
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_debug() {
+        let config = Config::parse(MINIMAL).unwrap();
+        let printed = format!("{config:?}");
+        assert!(!printed.contains("sk-test-123"));
+        assert!(printed.contains("[redacted]"));
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let text = format!("{MINIMAL}\n[storage]\ndatabse = \"x\"\n");
+        assert!(Config::parse(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_plain_http_feeds_and_foreign_webhooks() {
+        let http_feed =
+            format!("{MINIMAL}\n[[feeds]]\nname = \"x\"\nurl = \"http://example.com/rss\"\n");
+        assert!(Config::parse(&http_feed).is_err());
+        let webhook = format!(
+            "{MINIMAL}\n[delivery.discord]\nwebhook_url = \"https://evil.example/api/webhooks/1/x\"\n"
+        );
+        assert!(Config::parse(&webhook).is_err());
+    }
+
+    #[test]
+    fn refuses_world_readable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, MINIMAL).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = check_file_is_private(&path).unwrap_err().to_string();
+        assert!(err.contains("chmod 600"), "{err}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        check_file_is_private(&path).unwrap();
+    }
+
+    #[test]
+    fn refuses_config_inside_git_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, MINIMAL).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = check_file_is_private(&path).unwrap_err().to_string();
+        assert!(err.contains("git work tree"), "{err}");
+    }
+}

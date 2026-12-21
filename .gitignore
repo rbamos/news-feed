@@ -34,3 +34,18 @@ setup.log
 
 # Local OPAM switch
 _opam/
+
+
+# Added by cargo
+
+/target
+
+# Never commit configuration, secrets or local data: this repository is public.
+config.toml
+*.local.toml
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+transcripts/

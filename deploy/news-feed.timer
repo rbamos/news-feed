@@ -1,0 +1,11 @@
+[Unit]
+Description=Run news-feed twice a day
+
+[Timer]
+OnCalendar=*-*-* 06:30,18:30
+RandomizedDelaySec=10min
+# Catch up after the machine was off at the scheduled time.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

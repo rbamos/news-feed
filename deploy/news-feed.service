@@ -1,0 +1,70 @@
+# news-feed as a hardened, short-lived systemd service, started by news-feed.timer.
+#
+# Install (as root):
+#   install -m 755 target/release/news-feed /usr/local/bin/news-feed
+#   install -d -m 700 /etc/news-feed
+#   install -m 600 your-config.toml /etc/news-feed/config.toml
+#   install -m 644 deploy/news-feed.service deploy/news-feed.timer /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now news-feed.timer
+#
+# The service runs as a throwaway user, sees the config only as a systemd
+# credential, can write only its own state directory, and has no capabilities.
+# Check with: systemd-analyze security news-feed.service
+
+[Unit]
+Description=news-feed: collect news and send a digest
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/news-feed run
+TimeoutStartSec=30min
+
+# Identity, state and secrets
+DynamicUser=yes
+StateDirectory=news-feed
+StateDirectoryMode=0700
+LoadCredential=config:/etc/news-feed/config.toml
+UMask=0077
+
+# Filesystem
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# Kernel and privileges
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+PrivateUsers=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+# Network: outbound internet only. Link-local covers cloud metadata endpoints.
+# AF_UNIX is for the local DNS resolver.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=link-local multicast
+# If your DNS resolver is not on the LAN, you can also block the LAN:
+# IPAddressDeny=link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
+
+# Resources
+MemoryMax=1G
+TasksMax=64
