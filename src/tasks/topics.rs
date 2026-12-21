@@ -159,9 +159,7 @@ pub fn opening_message(topic: &Topic, previous: Option<(i64, String)>, today: &s
                  \"update\" only if something recent (in the last few weeks) matches."
             .to_string(),
         Some((when, notes)) => {
-            let when = chrono::DateTime::from_timestamp(when, 0)
-                .map(|d| d.format("%Y-%m-%d").to_string())
-                .unwrap_or_default();
+            let when = crate::clock::format(when, "%Y-%m-%d").unwrap_or_default();
             format!(
                 "Last checked {when}. Your notes from then (written by you, possibly wrong):\n\
                  <notes>\n{notes}\n</notes>"

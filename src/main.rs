@@ -9,6 +9,7 @@
 //!
 //! Options: --config PATH (default ~/.config/news-feed/config.toml)
 
+mod clock;
 mod config;
 mod db;
 mod deliver;
@@ -75,11 +76,11 @@ fn parse_args() -> Result<Args> {
 }
 
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    clock::now()
 }
 
 fn today() -> String {
-    chrono::Utc::now().format("%Y-%m-%d (%A)").to_string()
+    clock::format(now(), "%Y-%m-%d (%A)").unwrap_or_default()
 }
 
 /// The data directory holds article text and agent transcripts: owner-only.
@@ -109,7 +110,10 @@ fn save_transcript<T>(dir: &Path, task: &str, outcome: &Outcome<T>) {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .take(60)
             .collect();
-        let name = format!("{}-{safe}.json", chrono::Utc::now().format("%Y%m%dT%H%M%S"));
+        let name = format!(
+            "{}-{safe}.json",
+            clock::format(now(), "%Y%m%dT%H%M%S").unwrap_or_default()
+        );
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

@@ -99,8 +99,7 @@ CREATE TABLE IF NOT EXISTS topic_updates (
 "#;
 
 fn format_time(ts: Option<i64>) -> Option<String> {
-    ts.and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+    ts.and_then(|t| crate::clock::format(t, "%Y-%m-%d %H:%M UTC"))
 }
 
 fn snippet(text: &str, max: usize) -> String {

@@ -59,8 +59,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<NewArticle>> {
                 title: fragment_to_text(&item.web_title),
                 published: item
                     .web_publication_date
-                    .and_then(|d| chrono::DateTime::parse_from_rfc3339(&d).ok())
-                    .map(|d| d.timestamp()),
+                    .and_then(|d| crate::clock::parse_rfc3339(&d)),
                 summary: fragment_to_text(&item.fields.trail_text),
                 body: fragment_to_text(&item.fields.body_text),
             })

@@ -103,8 +103,7 @@ impl Archive<'_> {
                             "source": article.source,
                             "title": article.title,
                             "published": article.published
-                                .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-                                .map(|d| d.to_rfc3339()),
+                                .and_then(|t| crate::clock::format(t, "%Y-%m-%dT%H:%M:%SZ")),
                             "untrusted_text": truncate(text, MAX_TEXT_FOR_MODEL),
                         }))
                     }

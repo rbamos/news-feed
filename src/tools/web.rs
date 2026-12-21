@@ -136,11 +136,7 @@ impl<'a, S: SearchBackend> Web<'a, S> {
                 source: site.clone(),
                 url,
                 title: fragment_to_text(&result.title),
-                published: result
-                    .time
-                    .as_deref()
-                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                    .map(|d| d.timestamp()),
+                published: result.time.as_deref().and_then(crate::clock::parse_rfc3339),
                 summary: fragment_to_text(result.snippet.as_deref().unwrap_or_default()),
                 body: String::new(),
             };
