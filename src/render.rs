@@ -42,22 +42,86 @@ struct Block {
     entries: Vec<Entry>,
 }
 
-/// Cleans model-written text: no control characters, nothing that looks like a link.
+/// Unicode format characters (category Cf): invisible, so they could hide
+/// inside a link and break the checks below.
+fn is_format(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}'
+        | '\u{0890}'..='\u{0891}' | '\u{08E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
+        | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
+}
+
+/// Drops control and invisible characters and makes all whitespace a plain
+/// space, before any check runs, so nothing can be hidden from the checks
+/// and then removed afterwards.
+fn normalize(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\n'),
+            // Other full stops that some clients treat as dots in hostnames.
+            '\u{3002}' | '\u{FF0E}' | '\u{FF61}' => Some('.'),
+            c if c.is_whitespace() => Some(' '),
+            c if c.is_control() || is_format(c) => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// Whether a run of letters, digits, '-' and '.' looks like a hostname
+/// that a mail client would turn into a link: "evil.com", "a.b.example",
+/// "192.168.0.1". Not "U.S", "e.g", "3.5" or "v1.2.3".
+fn looks_like_host(token: &str) -> bool {
+    let labels: Vec<&str> = token.trim_matches('.').split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+        return false;
+    }
+    let last = labels[labels.len() - 1];
+    let tld = last.chars().count() >= 2 && last.chars().all(char::is_alphabetic);
+    let ipv4 = labels.len() == 4 && labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit()));
+    tld || ipv4
+}
+
+fn contains_host(word: &str) -> bool {
+    word.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '.'))
+        .any(looks_like_host)
+}
+
+fn clean_word(word: &str) -> String {
+    let lower = word.to_lowercase();
+    let bare = lower.trim_start_matches(|c: char| !c.is_alphanumeric());
+    if lower.contains("://")
+        || lower.contains(":\\\\")
+        || lower.contains("mailto:")
+        || bare.starts_with("www.")
+    {
+        "[link removed]".to_string()
+    } else if contains_host(word) {
+        // Defanged rather than dropped: "example[.]com" still reads fine
+        // but no mail client links it.
+        word.replace('.', "[.]")
+    } else {
+        word.to_string()
+    }
+}
+
+/// Cleans model-written (and feed-supplied) text: no control or invisible
+/// characters, and nothing a mail client would turn into a link. Links in
+/// output come only from stored article records.
 pub fn clean(text: &str, max_chars: usize) -> String {
-    let words: Vec<String> = text
-        .split(' ')
-        .map(|word| {
-            let lower = word.to_ascii_lowercase();
-            if lower.contains("://") || lower.starts_with("www.") || lower.contains("mailto:") {
-                "[link removed]".to_string()
-            } else {
-                word.chars()
-                    .filter(|c| *c == '\n' || !c.is_control())
-                    .collect()
-            }
+    let lines: Vec<String> = normalize(text)
+        .split('\n')
+        .map(|line| {
+            line.split(' ')
+                .filter(|w| !w.is_empty())
+                .map(clean_word)
+                .collect::<Vec<_>>()
+                .join(" ")
         })
         .collect();
-    let joined = words.join(" ");
+    let joined = lines.join("\n");
     match joined.char_indices().nth(max_chars) {
         Some((idx, _)) => format!("{}…", &joined[..idx]),
         None => joined,
@@ -284,6 +348,52 @@ mod tests {
     use super::*;
     use crate::db::NewArticle;
     use crate::tasks::digest::{Item, Section};
+
+    #[test]
+    fn clean_catches_hidden_and_bare_links() {
+        // Characters stripped after a check could rebuild a link: they are
+        // stripped first now.
+        for hidden in [
+            "https:\u{0}//evil.test/login",
+            "https:\t//evil.test/login",
+            "ht\u{7f}tps://evil.test",
+            "https:\r//evil.test",
+            "https:\u{85}//evil.test",
+            "https:\u{200b}//evil.test",
+            "https\u{00ad}://evil.test",
+            "w\u{0}ww.evil",
+            "mailto\u{0}:x@evil",
+            "\u{feff}https://evil.test",
+        ] {
+            let out = clean(&format!("Log in at {hidden} now"), 200);
+            assert!(
+                !out.contains("://") && !out.contains("www.") && !out.contains("mailto:"),
+                "{hidden:?} -> {out:?}"
+            );
+            assert!(!out.contains("evil.test"), "{hidden:?} -> {out:?}");
+        }
+        for bare in [
+            "evil-bank.com/login",
+            "(evil.com)",
+            "see:evil.com",
+            "x@evil.test",
+            "secure.login.example.org/reset?x=1",
+            "evil\u{3002}com",
+            "еvil.com",
+            "10.0.0.1",
+        ] {
+            let out = clean(&format!("Verify at {bare} today"), 200);
+            assert!(out.contains("[.]"), "{bare:?} -> {out:?}");
+            assert!(
+                !out.split_whitespace().any(contains_host),
+                "{bare:?} -> {out:?}"
+            );
+        }
+        // Ordinary prose is left alone.
+        let prose = "The U.S. economy grew 3.5% in Q3, e.g. per v1.2.3 of the report... Really.";
+        assert_eq!(clean(prose, 200), prose);
+        assert_eq!(clean("two\nlines", 50), "two\nlines");
+    }
 
     #[test]
     fn clean_removes_links_and_controls() {
