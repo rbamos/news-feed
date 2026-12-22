@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::schedule::{Rule, Schedule};
+
 /// A string that never appears in `Debug` or `Display` output.
 #[derive(Clone, Deserialize)]
 #[serde(transparent)]
@@ -32,6 +34,8 @@ impl fmt::Debug for Secret {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// IANA timezone for schedules and dates, e.g. "America/Denver". Default UTC.
+    pub timezone: Option<String>,
     #[serde(default)]
     pub storage: Storage,
     #[serde(default)]
@@ -44,7 +48,7 @@ pub struct Config {
     pub kagi: Option<Kagi>,
     pub digest: Digest,
     #[serde(default)]
-    pub topics: Vec<Topic>,
+    pub tasks: Vec<Task>,
     /// Monthly spend cap across the LLM and Kagi.
     pub budget: Option<Budget>,
     #[serde(default)]
@@ -191,20 +195,42 @@ fn default_reads() -> u32 {
     6
 }
 
-/// Something to check on a schedule, such as "new season of a TV show".
-#[derive(Debug, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct Topic {
-    pub name: String,
-    /// What counts as news for this topic, in plain words.
-    pub instructions: String,
-    /// How often to check.
-    #[serde(default = "default_every")]
-    pub every_hours: u32,
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Always report what was found.
+    #[default]
+    Report,
+    /// Report only when something changed since the last run.
+    Watch,
 }
 
-fn default_every() -> u32 {
-    168
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Deliver {
+    /// Include the result in the next digest.
+    #[default]
+    Digest,
+    /// Send the result as its own message right away.
+    Now,
+}
+
+/// A research or news task in plain words, run by an agent on a schedule.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Task {
+    pub name: String,
+    /// What to do, in plain words.
+    pub prompt: String,
+    /// When: "daily 07:00", "weekdays 08:30", "weekly mon 09:00", "every 6h", or a list.
+    pub schedule: Schedule,
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default)]
+    pub deliver: Deliver,
+    /// Override [kagi] max_searches / max_reads for this task.
+    pub max_searches: Option<u32>,
+    pub max_reads: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -217,6 +243,16 @@ pub struct Digest {
     pub lookback_hours: u32,
     #[serde(default = "default_max_items")]
     pub max_items: u32,
+    /// When the digest goes out (the timer runs hourly).
+    #[serde(default = "default_digest_schedule")]
+    pub schedule: Schedule,
+}
+
+fn default_digest_schedule() -> Schedule {
+    Schedule(vec![
+        Rule::parse("daily 06:30").unwrap(),
+        Rule::parse("daily 18:30").unwrap(),
+    ])
 }
 
 fn default_lookback() -> u32 {
@@ -302,13 +338,20 @@ impl Config {
                 );
             }
         }
-        if !self.topics.is_empty() && self.kagi.is_none() {
-            bail!("[[topics]] need a [kagi] section: topic checks search the web");
-        }
+        crate::schedule::timezone(self.timezone.as_deref())?;
         let mut names = std::collections::HashSet::new();
-        for topic in &self.topics {
-            if !names.insert(topic.name.as_str()) {
-                bail!("topic {:?} is listed twice", topic.name);
+        for task in &self.tasks {
+            if !names.insert(task.name.as_str()) {
+                bail!("task {:?} is listed twice", task.name);
+            }
+            if task.prompt.trim().is_empty() {
+                bail!("task {:?} has an empty prompt", task.name);
+            }
+            if task.mode == Mode::Watch && self.kagi.is_none() {
+                bail!(
+                    "task {:?} is a watch task and needs [kagi] to search the web",
+                    task.name
+                );
             }
         }
         if self.digest.interests.is_empty() {
@@ -436,7 +479,9 @@ mod tests {
     fn example_config_parses() {
         let config = Config::parse(include_str!("../config.example.toml")).unwrap();
         assert!(config.kagi.is_some());
-        assert!(!config.topics.is_empty());
+        assert!(!config.tasks.is_empty());
+        assert!(config.tasks.iter().any(|t| t.mode == Mode::Watch));
+        crate::schedule::timezone(config.timezone.as_deref()).unwrap();
     }
 
     #[test]
@@ -463,10 +508,28 @@ mod tests {
     }
 
     #[test]
-    fn topics_require_kagi() {
-        let text = format!("{MINIMAL}\n[[topics]]\nname = \"x\"\ninstructions = \"y\"\n");
-        let err = Config::parse(&text).unwrap_err().to_string();
+    fn tasks_parse_with_defaults_and_watch_needs_kagi() {
+        let report = format!(
+            "{MINIMAL}\n[[tasks]]\nname = \"x\"\nprompt = \"Summarize climbing news\"\nschedule = \"weekly mon 09:00\"\n"
+        );
+        let config = Config::parse(&report).unwrap();
+        assert_eq!(config.tasks[0].mode, Mode::Report);
+        assert_eq!(config.tasks[0].deliver, Deliver::Digest);
+        assert_eq!(
+            config.digest.schedule.to_string(),
+            "daily 06:30, daily 18:30"
+        );
+        let watch = format!("{report}mode = \"watch\"\n");
+        let err = Config::parse(&watch).unwrap_err().to_string();
         assert!(err.contains("kagi"), "{err}");
+        let bad_schedule = report.replace("weekly mon 09:00", "whenever");
+        assert!(Config::parse(&bad_schedule).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_timezone() {
+        let text = format!("timezone = \"Mars/Olympus\"\n{MINIMAL}");
+        assert!(Config::parse(&text).is_err());
     }
 
     #[test]

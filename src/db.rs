@@ -83,10 +83,10 @@ CREATE TABLE IF NOT EXISTS digests (
     json    TEXT NOT NULL
 );
 
--- What the topic tracker knew after its last check of each topic.
-CREATE TABLE IF NOT EXISTS topics (
+-- When each scheduled task last ran, and its notes for the next run.
+CREATE TABLE IF NOT EXISTS task_state (
     name         TEXT PRIMARY KEY,
-    last_checked INTEGER NOT NULL,
+    last_run     INTEGER NOT NULL,
     notes        TEXT NOT NULL DEFAULT ''
 );
 -- What this program spent, as it recorded it (USD).
@@ -104,9 +104,9 @@ CREATE TABLE IF NOT EXISTS kv (
     value TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS topic_updates (
+CREATE TABLE IF NOT EXISTS task_results (
     id        INTEGER PRIMARY KEY,
-    topic     TEXT NOT NULL,
+    task      TEXT NOT NULL,
     created   INTEGER NOT NULL,
     json      TEXT NOT NULL,
     delivered INTEGER NOT NULL DEFAULT 0
@@ -289,47 +289,47 @@ impl Db {
         Ok(())
     }
 
-    pub fn topic_state(&self, name: &str) -> Result<Option<(i64, String)>> {
+    pub fn task_state(&self, name: &str) -> Result<Option<(i64, String)>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT last_checked, notes FROM topics WHERE name = ?1",
+                "SELECT last_run, notes FROM task_state WHERE name = ?1",
                 [name],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
     }
 
-    pub fn save_topic_state(&self, name: &str, now: i64, notes: &str) -> Result<()> {
+    pub fn save_task_state(&self, name: &str, now: i64, notes: &str) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO topics (name, last_checked, notes) VALUES (?1, ?2, ?3)
-             ON CONFLICT(name) DO UPDATE SET last_checked = excluded.last_checked, notes = excluded.notes",
+            "INSERT INTO task_state (name, last_run, notes) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET last_run = excluded.last_run, notes = excluded.notes",
             params![name, now, notes],
         )?;
         Ok(())
     }
 
-    pub fn add_topic_update(&self, topic: &str, now: i64, json: &str) -> Result<()> {
+    pub fn add_task_result(&self, task: &str, now: i64, json: &str) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO topic_updates (topic, created, json) VALUES (?1, ?2, ?3)",
-            params![topic, now, json],
+            "INSERT INTO task_results (task, created, json) VALUES (?1, ?2, ?3)",
+            params![task, now, json],
         )?;
         Ok(())
     }
 
-    /// Topic updates not yet delivered: (id, topic, json).
-    pub fn pending_topic_updates(&self) -> Result<Vec<(i64, String, String)>> {
+    /// Task results not yet delivered: (id, task, json).
+    pub fn pending_task_results(&self) -> Result<Vec<(i64, String, String)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, topic, json FROM topic_updates WHERE delivered = 0 ORDER BY created",
+            "SELECT id, task, json FROM task_results WHERE delivered = 0 ORDER BY created",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn mark_topic_updates_delivered(&self, ids: &[i64]) -> Result<()> {
+    pub fn mark_task_results_delivered(&self, ids: &[i64]) -> Result<()> {
         for id in ids {
             self.conn
-                .execute("UPDATE topic_updates SET delivered = 1 WHERE id = ?1", [id])?;
+                .execute("UPDATE task_results SET delivered = 1 WHERE id = ?1", [id])?;
         }
         Ok(())
     }
@@ -473,17 +473,17 @@ mod tests {
     }
 
     #[test]
-    fn topic_state_round_trips() {
+    fn task_state_round_trips() {
         let db = Db::open_in_memory().unwrap();
-        assert!(db.topic_state("t").unwrap().is_none());
-        db.save_topic_state("t", 5, "a").unwrap();
-        db.save_topic_state("t", 9, "b").unwrap();
-        assert_eq!(db.topic_state("t").unwrap(), Some((9, "b".to_string())));
-        db.add_topic_update("t", 9, "{}").unwrap();
-        let pending = db.pending_topic_updates().unwrap();
+        assert!(db.task_state("t").unwrap().is_none());
+        db.save_task_state("t", 5, "a").unwrap();
+        db.save_task_state("t", 9, "b").unwrap();
+        assert_eq!(db.task_state("t").unwrap(), Some((9, "b".to_string())));
+        db.add_task_result("t", 9, "{}").unwrap();
+        let pending = db.pending_task_results().unwrap();
         assert_eq!(pending.len(), 1);
-        db.mark_topic_updates_delivered(&[pending[0].0]).unwrap();
-        assert!(db.pending_topic_updates().unwrap().is_empty());
+        db.mark_task_results_delivered(&[pending[0].0]).unwrap();
+        assert!(db.pending_task_results().unwrap().is_empty());
     }
 
     #[test]

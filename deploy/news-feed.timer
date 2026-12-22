@@ -1,9 +1,9 @@
 [Unit]
-Description=Run news-feed twice a day
+Description=Run news-feed hourly (it does whatever is due)
 
 [Timer]
-OnCalendar=*-*-* 06:30,18:30
-RandomizedDelaySec=10min
+OnCalendar=hourly
+RandomizedDelaySec=5min
 # Catch up after the machine was off at the scheduled time.
 Persistent=true
 

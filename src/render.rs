@@ -1,4 +1,4 @@
-//! Turns digests and topic reports into email and Discord messages.
+//! Turns digests and task results into email and Discord messages.
 //!
 //! Model text is cleaned (control characters and anything URL-like removed)
 //! and escaped for each format. Links come only from stored articles, by id.
@@ -7,11 +7,12 @@ use anyhow::Result;
 
 use crate::db::Db;
 use crate::tasks::digest::Digest;
-use crate::tasks::topics::TopicReport;
+use crate::tasks::scheduled::TaskReport;
 
-pub struct TopicUpdate {
-    pub topic: String,
-    pub report: TopicReport,
+/// A scheduled task's result, to be sent.
+pub struct TaskResult {
+    pub task: String,
+    pub report: TaskReport,
 }
 
 pub struct Rendered {
@@ -36,6 +37,8 @@ struct Entry {
 
 struct Block {
     heading: String,
+    /// A paragraph under the heading (a task's summary).
+    intro: String,
     entries: Vec<Entry>,
 }
 
@@ -106,19 +109,20 @@ fn links(db: &Db, ids: &[i64]) -> Result<Vec<Link>> {
     Ok(out)
 }
 
-fn blocks(digest: Option<&Digest>, topics: &[TopicUpdate], db: &Db) -> Result<Vec<Block>> {
+fn blocks(digest: Option<&Digest>, tasks: &[TaskResult], db: &Db) -> Result<Vec<Block>> {
     let mut out = Vec::new();
-    if !topics.is_empty() {
+    for t in tasks {
         let mut entries = Vec::new();
-        for t in topics {
+        for item in &t.report.items {
             entries.push(Entry {
-                headline: clean(&t.topic, 200),
-                summary: clean(&t.report.summary, 1_200),
-                links: links(db, &t.report.article_ids)?,
+                headline: clean(&item.headline, 200),
+                summary: clean(&item.summary, 1_200),
+                links: links(db, &item.article_ids)?,
             });
         }
         out.push(Block {
-            heading: "Tracked topics".into(),
+            heading: clean(&t.task, 120),
+            intro: clean(&t.report.summary, 1_500),
             entries,
         });
     }
@@ -134,6 +138,7 @@ fn blocks(digest: Option<&Digest>, topics: &[TopicUpdate], db: &Db) -> Result<Ve
             }
             out.push(Block {
                 heading: clean(&section.heading, 120),
+                intro: String::new(),
                 entries,
             });
         }
@@ -142,16 +147,16 @@ fn blocks(digest: Option<&Digest>, topics: &[TopicUpdate], db: &Db) -> Result<Ve
 }
 
 pub fn render(
+    subject: &str,
     digest: Option<&Digest>,
-    topics: &[TopicUpdate],
+    tasks: &[TaskResult],
     db: &Db,
-    today: &str,
 ) -> Result<Rendered> {
     let overview = digest
         .map(|d| clean(&d.overview, 1_500))
         .unwrap_or_default();
-    let blocks = blocks(digest, topics, db)?;
-    let subject = format!("News digest, {today}");
+    let blocks = blocks(digest, tasks, db)?;
+    let subject = clean(subject, 200);
 
     // Plain text.
     let mut text = format!("{subject}\n\n");
@@ -161,6 +166,9 @@ pub fn render(
     }
     for b in &blocks {
         text.push_str(&format!("== {} ==\n\n", b.heading));
+        if !b.intro.is_empty() {
+            text.push_str(&format!("{}\n\n", b.intro));
+        }
         for e in &b.entries {
             text.push_str(&format!("* {}\n{}\n", e.headline, e.summary));
             for l in &e.links {
@@ -187,6 +195,9 @@ pub fn render(
             "<h2 style=\"font-size: 1.15em; border-bottom: 1px solid #ddd;\">{}</h2>",
             escape_html(&b.heading)
         ));
+        if !b.intro.is_empty() {
+            html.push_str(&format!("<p>{}</p>", escape_html(&b.intro)));
+        }
         for e in &b.entries {
             html.push_str(&format!("<h3 style=\"font-size: 1em; margin-bottom: 0.2em;\">{}</h3><p style=\"margin-top: 0;\">{}</p>",
                 escape_html(&e.headline), escape_html(&e.summary)));
@@ -220,10 +231,11 @@ pub fn render(
         current.push_str(&piece);
     };
     for b in &blocks {
-        push(
-            format!("\n__**{}**__\n", escape_discord(&b.heading)),
-            &mut current,
-        );
+        let mut heading = format!("\n__**{}**__\n", escape_discord(&b.heading));
+        if !b.intro.is_empty() {
+            heading.push_str(&format!("{}\n", escape_discord(&b.intro)));
+        }
+        push(heading, &mut current);
         for e in &b.entries {
             let mut piece = format!(
                 "**{}**\n{}\n",
@@ -305,7 +317,7 @@ mod tests {
                 }],
             }],
         };
-        let r = render(Some(&digest), &[], &db, "2026-12-20").unwrap();
+        let r = render("News digest, 2026-12-20", Some(&digest), &[], &db).unwrap();
         assert!(!r.html.contains("<img"));
         assert!(!r.html.contains("evil.test"));
         assert!(r.html.contains("href=\"https://real.test/a\""));

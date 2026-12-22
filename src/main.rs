@@ -1,14 +1,7 @@
 //! news-feed: collects news, has agents read and follow up on it, and sends a digest.
 //!
-//! Commands:
-//!   collect             fetch feeds and APIs into the local database
-//!   topics              check tracked topics that are due
-//!   digest [--dry-run]  write and send the digest (with pending topic updates)
-//!   run [--dry-run]     collect, topics, digest
-//!   spend               show this month's spend against the [budget] cap
-//!   check-config        validate the config and print a summary (no secrets)
-//!
-//! Options: --config PATH (default ~/.config/news-feed/config.toml)
+//! See usage.txt for the commands. The systemd timer runs `news-feed run`
+//! hourly; each run collects, then does whichever tasks and digest are due.
 
 mod budget;
 mod clock;
@@ -20,6 +13,7 @@ mod harness;
 mod kagi;
 mod llm;
 mod render;
+mod schedule;
 mod sources;
 mod tasks;
 mod text;
@@ -33,26 +27,32 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
+use jiff::tz::TimeZone;
+
 use crate::budget::{Gate, KagiPrices, Meter};
 use crate::config::Config;
+use crate::config::{Deliver, Task};
 use crate::db::Db;
 use crate::harness::{Limits, Outcome};
 use crate::kagi::KagiClient;
 use crate::llm::OpenAiCompatible;
-use crate::render::TopicUpdate;
+use crate::render::TaskResult;
 use crate::tasks::digest::{self, DigestTask};
-use crate::tasks::topics::{self, Status, TopicReport, TopicTask};
+use crate::tasks::scheduled::{self, TaskReport, TaskRun};
 use crate::tools::archive::Archive;
 use crate::tools::web::Web;
 
 struct Args {
     command: String,
+    /// For `task NAME`.
+    argument: Option<String>,
     config: Option<PathBuf>,
     dry_run: bool,
 }
 
 fn parse_args() -> Result<Args> {
     let mut command = None;
+    let mut argument = None;
     let mut config = None;
     let mut dry_run = false;
     let mut args = std::env::args().skip(1);
@@ -69,11 +69,15 @@ fn parse_args() -> Result<Args> {
             other if command.is_none() && !other.starts_with('-') => {
                 command = Some(other.to_string())
             }
+            other if argument.is_none() && !other.starts_with('-') => {
+                argument = Some(other.to_string())
+            }
             other => bail!("unexpected argument {other:?}; see --help"),
         }
     }
     Ok(Args {
         command: command.context("missing command; see --help")?,
+        argument,
         config,
         dry_run,
     })
@@ -83,8 +87,8 @@ fn now() -> i64 {
     clock::now()
 }
 
-fn today() -> String {
-    clock::format(now(), "%Y-%m-%d (%A)").unwrap_or_default()
+fn today(tz: &TimeZone) -> String {
+    clock::format_in(now(), "%Y-%m-%d (%A)", tz).unwrap_or_default()
 }
 
 /// The data directory holds article text and agent transcripts: owner-only.
@@ -163,9 +167,10 @@ async fn collect(config: &Config, db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// What agent runs share: the model client and the spend meter.
+/// What agent runs share: the model client, Kagi, the spend meter.
 struct Agents {
     model: OpenAiCompatible,
+    kagi: Option<KagiClient>,
     meter: Arc<Meter>,
     prices: KagiPrices,
 }
@@ -174,6 +179,7 @@ impl Agents {
     fn new(config: &Config, meter: Arc<Meter>) -> Result<Agents> {
         Ok(Agents {
             model: OpenAiCompatible::new(&config.llm, meter.clone())?,
+            kagi: config.kagi.as_ref().map(KagiClient::new).transpose()?,
             prices: KagiPrices::from_config(config.budget.as_ref()),
             meter,
         })
@@ -192,72 +198,58 @@ impl Agents {
             _ => true,
         }
     }
-}
 
-async fn check_topics(config: &Config, db: &Db, dir: &Path, agents: &Agents) -> Result<()> {
-    let Some(kagi_config) = &config.kagi else {
-        return Ok(());
-    };
-    let kagi = KagiClient::new(kagi_config)?;
-    let limits = agents.limits(config);
-    for topic in &config.topics {
-        let state = db.topic_state(&topic.name)?;
-        let t = now();
-        if !topics::is_due(topic, state.as_ref().map(|s| s.0), t) {
-            continue;
-        }
-        if !agents.can_start(config) {
-            eprintln!("monthly spend cap nearly reached; skipping the remaining topics");
-            break;
-        }
-        eprintln!("topic {:?}: checking", topic.name);
-        let web = Web::new(
-            &kagi,
-            db,
-            t,
-            kagi_config.max_searches,
-            kagi_config.max_reads,
-        )
-        .metered(agents.meter.clone(), agents.prices);
-        let mut task = TopicTask {
-            archive: Archive { db, now: t },
-            web,
-        };
-        let opening = topics::opening_message(topic, state, &today());
-        let outcome = harness::run(
-            &agents.model,
-            &mut task,
-            topics::SYSTEM_PROMPT,
-            opening,
-            &limits,
-        )
-        .await;
-        agents.meter.flush(db, now())?;
-        save_transcript(dir, &format!("topic-{}", topic.name), &outcome);
-        match outcome.result {
-            Ok(report) => {
-                // Notes are fed back next time inside <notes> tags; keep them from closing the tag.
-                let notes = report
-                    .notes_for_next_time
-                    .replace("<notes>", "")
-                    .replace("</notes>", "");
-                db.save_topic_state(&topic.name, t, &notes)?;
-                if report.status == Status::Update {
-                    eprintln!("topic {:?}: update found", topic.name);
-                    db.add_topic_update(&topic.name, t, &serde_json::to_string(&report)?)?;
-                } else {
-                    eprintln!("topic {:?}: no change", topic.name);
-                }
-            }
-            // Not marked as checked, so it is retried on the next run.
-            Err(e) => eprintln!("topic {:?}: failed: {e:#}", topic.name),
-        }
+    fn web<'a>(
+        &'a self,
+        config: &Config,
+        db: &'a Db,
+        now: i64,
+        task: Option<&Task>,
+    ) -> Option<Web<'a, KagiClient>> {
+        let (client, k) = (self.kagi.as_ref()?, config.kagi.as_ref()?);
+        let searches = task.and_then(|t| t.max_searches).unwrap_or(k.max_searches);
+        let reads = task.and_then(|t| t.max_reads).unwrap_or(k.max_reads);
+        Some(Web::new(client, db, now, searches, reads).metered(self.meter.clone(), self.prices))
     }
-    Ok(())
 }
 
-/// Sends to every configured channel. Returns whether anything was sent;
-/// with no channel configured, prints instead.
+/// Shared by every step of one invocation.
+struct Ctx<'a> {
+    config: &'a Config,
+    db: &'a Db,
+    dir: &'a Path,
+    tz: TimeZone,
+    dry_run: bool,
+}
+
+impl Ctx<'_> {
+    fn date(&self, seconds: i64) -> String {
+        clock::format_in(seconds, "%Y-%m-%d", &self.tz).unwrap_or_default()
+    }
+
+    fn due_tasks(&self, t: i64) -> Result<Vec<&Task>> {
+        let mut due = Vec::new();
+        for task in &self.config.tasks {
+            let last = self.db.task_state(&task.name)?.map(|s| s.0);
+            if task.schedule.is_due(last, t, &self.tz) {
+                due.push(task);
+            }
+        }
+        Ok(due)
+    }
+
+    fn digest_due(&self, t: i64) -> Result<bool> {
+        let last = self
+            .db
+            .get_kv(DIGEST_LAST_RUN)?
+            .and_then(|v| v.parse().ok());
+        Ok(self.config.digest.schedule.is_due(last, t, &self.tz))
+    }
+}
+
+const DIGEST_LAST_RUN: &str = "digest_last_run";
+
+/// Sends to every configured channel; with none configured, prints instead.
 async fn deliver_all(config: &Config, rendered: &render::Rendered) -> Result<()> {
     let channels = &config.delivery;
     if channels.email.is_none() && channels.discord.is_none() {
@@ -284,32 +276,129 @@ async fn deliver_all(config: &Config, rendered: &render::Rendered) -> Result<()>
     Ok(())
 }
 
-async fn run_digest(
-    config: &Config,
-    db: &Db,
-    dir: &Path,
-    agents: &Agents,
-    dry_run: bool,
-) -> Result<()> {
+/// Runs one scheduled task now, and delivers or stores its result.
+async fn run_task(ctx: &Ctx<'_>, agents: &Agents, task: &Task) -> Result<()> {
+    let (config, db) = (ctx.config, ctx.db);
+    let state = db.task_state(&task.name)?;
     let t = now();
+    eprintln!("task {:?}: running", task.name);
+    let web = agents.web(config, db, t, Some(task));
+    let opening =
+        scheduled::opening_message(task, state.clone(), &today(&ctx.tz), web.is_some(), |s| {
+            ctx.date(s)
+        });
+    let mut run = TaskRun {
+        archive: Archive { db, now: t },
+        web,
+    };
+    let outcome = harness::run(
+        &agents.model,
+        &mut run,
+        scheduled::SYSTEM_PROMPT,
+        opening,
+        &agents.limits(config),
+    )
+    .await;
+    agents.meter.flush(db, now())?;
+    save_transcript(ctx.dir, &format!("task-{}", task.name), &outcome);
+
+    let report = match outcome.result {
+        Ok(report) => report,
+        Err(e) => {
+            // Marked as run anyway (keeping the old notes), so a failing task
+            // waits for its next scheduled time instead of retrying hourly.
+            if !ctx.dry_run {
+                let notes = state.map(|s| s.1).unwrap_or_default();
+                db.save_task_state(&task.name, t, &notes)?;
+            }
+            return Err(e.context(format!("task {:?} failed", task.name)));
+        }
+    };
+    if ctx.dry_run {
+        let result = TaskResult {
+            task: task.name.clone(),
+            report,
+        };
+        let r = render::render(&format!("{} (dry run)", task.name), None, &[result], db)?;
+        println!("{}", r.text);
+        return Ok(());
+    }
+    db.save_task_state(
+        &task.name,
+        t,
+        &scheduled::clean_notes(&report.notes_for_next_time),
+    )?;
+    if !report.worth_sending(task.mode) {
+        eprintln!("task {:?}: nothing new", task.name);
+        return Ok(());
+    }
+    if task.deliver == Deliver::Now {
+        let result = TaskResult {
+            task: task.name.clone(),
+            report: report.clone(),
+        };
+        let subject = format!("{}: {}", task.name, ctx.date(t));
+        let sent = match render::render(&subject, None, &[result], db) {
+            Ok(rendered) => deliver_all(config, &rendered).await,
+            Err(e) => Err(e),
+        };
+        match sent {
+            Ok(()) => {
+                eprintln!("task {:?}: sent", task.name);
+                return Ok(());
+            }
+            Err(e) => eprintln!(
+                "task {:?}: sending failed, keeping it for the digest: {e:#}",
+                task.name
+            ),
+        }
+    }
+    db.add_task_result(&task.name, t, &serde_json::to_string(&report)?)?;
+    eprintln!("task {:?}: saved for the next digest", task.name);
+    Ok(())
+}
+
+async fn run_tasks(ctx: &Ctx<'_>, agents: &Agents, due: &[&Task]) -> Result<()> {
+    let mut failed = Vec::new();
+    for task in due {
+        if !agents.can_start(ctx.config) {
+            eprintln!("monthly spend cap nearly reached; skipping the remaining tasks");
+            break;
+        }
+        if let Err(e) = run_task(ctx, agents, task).await {
+            eprintln!("{e:#}");
+            failed.push(task.name.as_str());
+        }
+    }
+    if !failed.is_empty() {
+        bail!("tasks failed: {}", failed.join(", "));
+    }
+    Ok(())
+}
+
+async fn run_digest(ctx: &Ctx<'_>, agents: &Agents) -> Result<()> {
+    let (config, db) = (ctx.config, ctx.db);
+    let t = now();
+    if !ctx.dry_run {
+        db.set_kv(DIGEST_LAST_RUN, &t.to_string())?;
+    }
     let lookback = t - i64::from(config.digest.lookback_hours) * 3_600;
     let since = db
         .last_digest_time()?
         .map_or(lookback, |last| last.max(lookback));
     let listed = digest::new_articles(db, since)?;
 
-    let pending = db.pending_topic_updates()?;
-    let mut updates = Vec::new();
-    let mut update_ids = Vec::new();
-    for (id, topic, raw) in pending {
-        update_ids.push(id);
-        match serde_json::from_str::<TopicReport>(&raw) {
-            Ok(report) => updates.push(TopicUpdate { topic, report }),
-            Err(e) => eprintln!("skipping unreadable topic update {id}: {e}"),
+    let mut results = Vec::new();
+    let mut result_ids = Vec::new();
+    for (id, task, raw) in db.pending_task_results()? {
+        result_ids.push(id);
+        match serde_json::from_str::<TaskReport>(&raw) {
+            Ok(report) => results.push(TaskResult { task, report }),
+            Err(e) => eprintln!("skipping unreadable task result {id}: {e}"),
         }
     }
 
-    if listed.is_empty() && updates.is_empty() {
+    if listed.is_empty() && results.is_empty() {
         eprintln!("nothing new since the last digest");
         return Ok(());
     }
@@ -317,54 +406,46 @@ async fn run_digest(
     let mut digest_result = None;
     if !listed.is_empty() && !agents.can_start(config) {
         eprintln!("monthly spend cap nearly reached; skipping the digest agent");
-        if updates.is_empty() {
+        if results.is_empty() {
             return Ok(());
         }
     } else if !listed.is_empty() {
         eprintln!("digest: {} new articles", listed.len());
-        let kagi = config.kagi.as_ref().map(KagiClient::new).transpose()?;
-        let web = match (&kagi, &config.kagi) {
-            (Some(client), Some(k)) => Some(
-                Web::new(client, db, t, k.max_searches, k.max_reads)
-                    .metered(agents.meter.clone(), agents.prices),
-            ),
-            _ => None,
-        };
-        let has_web = web.is_some();
+        let web = agents.web(config, db, t, None);
+        let opening = digest::opening_message(
+            &listed,
+            &config.digest.interests,
+            config.digest.max_items,
+            web.is_some(),
+            &today(&ctx.tz),
+        );
         let mut task = DigestTask {
             archive: Archive { db, now: t },
             web,
             max_items: config.digest.max_items,
         };
-        let opening = digest::opening_message(
-            &listed,
-            &config.digest.interests,
-            config.digest.max_items,
-            has_web,
-            &today(),
-        );
-        let limits = agents.limits(config);
         let outcome = harness::run(
             &agents.model,
             &mut task,
             digest::SYSTEM_PROMPT,
             opening,
-            &limits,
+            &agents.limits(config),
         )
         .await;
         agents.meter.flush(db, now())?;
-        save_transcript(dir, "digest", &outcome);
+        save_transcript(ctx.dir, "digest", &outcome);
         match outcome.result {
             Ok(d) => digest_result = Some(d),
-            Err(e) if !updates.is_empty() => {
-                eprintln!("digest failed, sending topic updates only: {e:#}")
+            Err(e) if !results.is_empty() => {
+                eprintln!("digest failed, sending task results only: {e:#}")
             }
             Err(e) => return Err(e.context("digest failed")),
         }
     }
 
-    let rendered = render::render(digest_result.as_ref(), &updates, db, &today())?;
-    if dry_run {
+    let subject = format!("News digest, {}", today(&ctx.tz));
+    let rendered = render::render(&subject, digest_result.as_ref(), &results, db)?;
+    if ctx.dry_run {
         println!("{}", rendered.text);
         return Ok(());
     }
@@ -372,37 +453,32 @@ async fn run_digest(
     if let Some(d) = &digest_result {
         db.record_digest(&serde_json::to_string(d)?, t)?;
     }
-    db.mark_topic_updates_delivered(&update_ids)?;
+    db.mark_task_results_delivered(&result_ids)?;
     eprintln!("digest sent");
     Ok(())
 }
 
 /// Tells the reader, once per month, that agents are paused by the spend cap.
-async fn notify_cap_reached(
-    config: &Config,
-    db: &Db,
-    status: &budget::Status,
-    dry_run: bool,
-) -> Result<()> {
+async fn notify_cap_reached(ctx: &Ctx<'_>, status: &budget::Status) -> Result<()> {
     let month = clock::format(now(), "%Y-%m").unwrap_or_default();
     eprintln!(
         "monthly spend cap reached: ${:.2} of ${:.2}; agents paused until next month",
         status.spent(),
         status.cap
     );
-    if dry_run || db.get_kv("cap_notice_month")?.as_deref() == Some(month.as_str()) {
+    if ctx.dry_run || ctx.db.get_kv("cap_notice_month")?.as_deref() == Some(month.as_str()) {
         return Ok(());
     }
     let text = format!(
-        "news-feed has spent ${:.2} of its ${:.2} monthly cap, so digests and topic checks are \
-         paused until next month (UTC). Collection continues, and pending topic updates will be \
-         sent with the next digest. To change the cap, edit [budget] in the config.",
+        "news-feed has spent ${:.2} of its ${:.2} monthly cap, so digests and scheduled tasks \
+         are paused until next month (UTC). Collection continues, and pending task results \
+         will be sent with the next digest. To change the cap, edit [budget] in the config.",
         status.spent(),
         status.cap
     );
     let rendered = render::notice("News digest paused: monthly spend cap reached", &text);
-    deliver_all(config, &rendered).await?;
-    db.set_kv("cap_notice_month", &month)?;
+    deliver_all(ctx.config, &rendered).await?;
+    ctx.db.set_kv("cap_notice_month", &month)?;
     Ok(())
 }
 
@@ -441,6 +517,10 @@ async fn print_spend(config: &Config, db: &Db) -> Result<()> {
 fn print_summary(config: &Config) -> Result<()> {
     let yes_no = |b: bool| if b { "yes" } else { "no" };
     println!("config OK");
+    println!(
+        "  timezone:   {}",
+        config.timezone.as_deref().unwrap_or("UTC")
+    );
     println!("  database:   {}", config.database_path()?.display());
     println!(
         "  model:      {} via {}",
@@ -456,7 +536,7 @@ fn print_summary(config: &Config) -> Result<()> {
             "no (agents cannot search the web)"
         }
     );
-    println!("  topics:     {}", config.topics.len());
+    println!("  digest:     {}", config.digest.schedule);
     println!("  interests:  {}", config.digest.interests.len());
     match &config.budget {
         Some(b) => println!("  budget:     ${:.2}/month", b.monthly_usd),
@@ -477,30 +557,48 @@ fn print_summary(config: &Config) -> Result<()> {
             channels.join(", ")
         }
     );
+    println!("  tasks:      {}", config.tasks.len());
+    for t in &config.tasks {
+        println!(
+            "    {:?}: {:?}, {}, deliver {:?}",
+            t.name, t.mode, t.schedule, t.deliver
+        );
+    }
     Ok(())
 }
 
-/// Runs the agent steps, if the spend cap allows.
-async fn run_agents(
-    config: &Config,
-    db: &Db,
-    dir: &Path,
-    command: &str,
-    dry_run: bool,
-) -> Result<()> {
-    match budget::gate(config, db, now()).await? {
-        Gate::CapReached(status) => notify_cap_reached(config, db, &status, dry_run).await,
-        Gate::Open(meter) => {
-            let agents = Agents::new(config, meter)?;
-            if command != "digest" {
-                check_topics(config, db, dir, &agents).await?;
-            }
-            if command != "topics" {
-                run_digest(config, db, dir, &agents, dry_run).await?;
-            }
-            Ok(())
-        }
+/// What to do in this invocation.
+enum Plan<'a> {
+    /// Scheduled: whatever is due.
+    Due,
+    /// One task now, regardless of its schedule.
+    Task(&'a Task),
+    /// The digest now.
+    Digest,
+}
+
+async fn run_agents(ctx: &Ctx<'_>, plan: Plan<'_>) -> Result<()> {
+    let t = now();
+    let (tasks, digest_now): (Vec<&Task>, bool) = match plan {
+        Plan::Due => (ctx.due_tasks(t)?, ctx.digest_due(t)?),
+        Plan::Task(task) => (vec![task], false),
+        Plan::Digest => (Vec::new(), true),
+    };
+    // Nothing due: no model calls, and no billing API calls either.
+    if tasks.is_empty() && !digest_now {
+        eprintln!("nothing due");
+        return Ok(());
     }
+    let agents = match budget::gate(ctx.config, ctx.db, t).await? {
+        Gate::CapReached(status) => return notify_cap_reached(ctx, &status).await,
+        Gate::Open(meter) => Agents::new(ctx.config, meter)?,
+    };
+    // Tasks first, so results meant for the digest make it into this one.
+    let tasks_result = run_tasks(ctx, &agents, &tasks).await;
+    if digest_now {
+        run_digest(ctx, &agents).await?;
+    }
+    tasks_result
 }
 
 #[tokio::main]
@@ -511,16 +609,49 @@ async fn main() -> Result<()> {
         return print_summary(&config);
     }
     let (db, dir) = open_db(&config)?;
+    let ctx = Ctx {
+        config: &config,
+        db: &db,
+        dir: &dir,
+        tz: schedule::timezone(config.timezone.as_deref())?,
+        dry_run: args.dry_run,
+    };
     match args.command.as_str() {
         "collect" => collect(&config, &db).await,
         "spend" => print_spend(&config, &db).await,
-        "topics" | "digest" => run_agents(&config, &db, &dir, &args.command, args.dry_run).await,
+        "tasks" => {
+            let due = ctx.due_tasks(now())?;
+            if due.is_empty() {
+                eprintln!("no tasks due");
+                return Ok(());
+            }
+            run_agents_for(&ctx, due).await
+        }
+        "task" => {
+            let name = args.argument.context("usage: news-feed task NAME")?;
+            let task = config
+                .tasks
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&name))
+                .with_context(|| format!("no task named {name:?}; see check-config"))?;
+            run_agents(&ctx, Plan::Task(task)).await
+        }
+        "digest" => run_agents(&ctx, Plan::Digest).await,
         "run" => {
             collect(&config, &db).await?;
-            let result = run_agents(&config, &db, &dir, "run", args.dry_run).await;
+            let result = run_agents(&ctx, Plan::Due).await;
             prune_transcripts(&dir, config.storage.retention_days.unwrap_or(30));
             result
         }
         other => bail!("unknown command {other:?}; see --help"),
     }
+}
+
+/// `tasks`: the due tasks only, not the digest.
+async fn run_agents_for(ctx: &Ctx<'_>, due: Vec<&Task>) -> Result<()> {
+    let agents = match budget::gate(ctx.config, ctx.db, now()).await? {
+        Gate::CapReached(status) => return notify_cap_reached(ctx, &status).await,
+        Gate::Open(meter) => Agents::new(ctx.config, meter)?,
+    };
+    run_tasks(ctx, &agents, &due).await
 }

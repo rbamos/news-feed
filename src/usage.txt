@@ -1,16 +1,18 @@
-news-feed: collects news, has agents read and follow up on it, and sends a digest.
+news-feed: collects news, runs scheduled research tasks with agents, and sends a digest.
 
 Usage: news-feed [--config PATH] <command> [--dry-run]
 
 Commands:
+  run            Collect, then run whatever tasks and digest are due (the
+                 systemd timer runs this hourly)
   collect        Fetch feeds and APIs into the local database
-  topics         Check tracked topics that are due
-  digest         Write and send the digest, with pending topic updates
-  run            collect, then topics, then digest
+  tasks          Run the scheduled tasks that are due
+  task NAME      Run one task now, whatever its schedule
+  digest         Write and send the digest now, with pending task results
   spend          Show this month's spend against the [budget] cap
   check-config   Validate the config and print a summary (no secrets)
 
 Options:
   --config PATH  Config file. Default: $NEWS_FEED_CONFIG, the systemd credential
                  "config", or ~/.config/news-feed/config.toml
-  --dry-run      Print the digest instead of sending it, and record nothing
+  --dry-run      Print results instead of sending them, and record nothing

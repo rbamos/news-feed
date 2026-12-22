@@ -8,6 +8,9 @@
 # news-feed refuses to start if the config is readable by other users or lives
 # inside a git checkout, so a filled-in copy cannot end up in this public repo.
 
+# Timezone for schedules and dates (IANA name). Default UTC.
+timezone = "America/New_York"
+
 [llm]
 # Any OpenAI-compatible chat completions API; DeepInfra by default.
 # base_url = "https://api.deepinfra.com/v1/openai"
@@ -23,7 +26,7 @@ model = "deepseek-ai/DeepSeek-V4.1-Flash"
 
 [kagi]
 # Web search and page reading for the agents. Leave this section out and the
-# agents only see collected articles (and topic tracking is unavailable).
+# agents only see collected articles (and watch tasks are unavailable).
 # Consider restricting the key to this machine's IP in Kagi's API settings.
 api_key = "YOUR_KAGI_API_KEY"
 # max_searches = 10       # per agent run; Kagi bills per search
@@ -54,13 +57,47 @@ interests = [
 ]
 # lookback_hours = 36     # how far back "new since last digest" may reach
 # max_items = 15
+# When the digest goes out. The systemd timer runs news-feed hourly and each
+# run does whatever is due. One schedule or a list; formats as for tasks below.
+# schedule = ["daily 06:30", "daily 18:30"]
 
-# Topics to track. When one is due, an agent searches the web and reports only
-# if something changed since its last check. Requires [kagi].
-[[topics]]
+# Scheduled tasks: anything you would ask a research assistant, in plain
+# words. An agent runs each one on its schedule, searching the web (with
+# [kagi]) and the collected news, and remembers short notes between runs.
+#
+#   schedule  "daily 07:00", "weekdays 08:30", "weekly mon 09:00", "every 6h",
+#             "every 2d", or a list of these. Times are in `timezone`.
+#   mode      "report" (default): always send what it found.
+#             "watch": send only when something changed since the last run.
+#   deliver   "digest" (default): include it in the next digest.
+#             "now": send it as its own message right away.
+#   max_searches, max_reads: override the [kagi] limits for this task.
+#
+# Run one by hand with: news-feed task "NAME" --dry-run
+[[tasks]]
 name = "Example Show, season 3"
-instructions = "Tell me when a release date is announced, a trailer comes out, or it premieres."
-every_hours = 168
+prompt = "Tell me when season 3 of Example Show gets a release date or trailer, or premieres."
+schedule = "weekly mon 09:00"
+mode = "watch"
+
+[[tasks]]
+name = "Climbing access"
+prompt = """
+What happened this week with climbing access and land management in the US:
+crag closures and reopenings, raptor closures, and Access Fund campaigns.
+Skip gear and competition news."""
+schedule = "weekly fri 17:00"
+
+[[tasks]]
+name = "Actively exploited vulnerabilities"
+prompt = """
+Check for newly disclosed vulnerabilities that are being exploited in the wild
+and affect Linux servers, OpenSSH, systemd, or widely used Rust crates. Include
+what is affected and whether a fix is out."""
+schedule = "every 6h"
+mode = "watch"
+deliver = "now"
+max_searches = 6
 
 [[feeds]]
 name = "404 Media"

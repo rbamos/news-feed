@@ -1,7 +1,8 @@
 # news-feed
 
 Collects news on a schedule, has LLM agents read it and search the web for
-follow-ups, tracks topics you care about, and sends you a digest by email
+follow-ups, runs research tasks you write in plain words on a schedule, and
+sends you a digest by email
 and/or Discord. Built to keep its attack surface small.
 
 ## What it does
@@ -9,14 +10,33 @@ and/or Discord. Built to keep its attack surface small.
 1. **Collect.** Fetches RSS/Atom feeds and the Guardian's content API into a
    local SQLite database with full-text search. Plain code decides what is
    fetched; no model is involved.
-2. **Track topics.** For each `[[topics]]` entry that is due (say, "new
-   season of a show"), an agent searches the web with Kagi and reports only if
-   something changed since its last check. It keeps short notes between checks.
+2. **Scheduled tasks.** Each `[[tasks]]` entry is a request in plain words
+   with a schedule, such as "every Friday, what happened with climbing access
+   this week" or "tell me when season 3 of a show gets a release date". When
+   one is due, an agent works on it with web search (Kagi) and the collected
+   news, and keeps short notes for its next run. In `report` mode it always
+   sends what it found; in `watch` mode, only what changed.
 3. **Digest.** An agent reads the articles collected since the last digest,
    ranks them against your interests, searches the web for follow-ups on the
    important stories, and writes the digest.
-4. **Deliver.** By email (SMTP) and/or a Discord webhook. Topic updates are
-   included in the next digest.
+4. **Deliver.** By email (SMTP) and/or a Discord webhook. Task results go
+   into the next digest, or out right away with `deliver = "now"`.
+
+Example task:
+
+```toml
+[[tasks]]
+name = "Actively exploited vulnerabilities"
+prompt = """
+Check for newly disclosed vulnerabilities that are being exploited in the wild
+and affect Linux servers, OpenSSH, systemd, or widely used Rust crates."""
+schedule = "every 6h"      # or "daily 07:00", "weekdays 08:30", "weekly mon 09:00"
+mode = "watch"             # only tell me when something is new
+deliver = "now"            # its own message, not the next digest
+```
+
+Tasks come only from your config file: nothing the agents read can create or
+change one, and they use the same read-only tools and spend cap as the digest.
 
 Agents run on any OpenAI-compatible chat API with tool calling (DeepInfra by
 default). Web search and page reading go through the Kagi API.
@@ -75,7 +95,7 @@ cargo build --release
 
 install -d -m 700 ~/.config/news-feed
 install -m 600 config.example.toml ~/.config/news-feed/config.toml
-$EDITOR ~/.config/news-feed/config.toml   # keys, interests, topics, feeds, delivery
+$EDITOR ~/.config/news-feed/config.toml   # keys, interests, tasks, feeds, delivery
 
 ./target/release/news-feed check-config
 ./target/release/news-feed collect
@@ -89,7 +109,7 @@ Keys you need:
   `billing:read` scope (or set a separate `billing_api_key`). Set a monthly
   spending limit on the key in DeepInfra's dashboard as a backstop.
 - **Kagi** API key ([kagi.com/api/keys](https://kagi.com/api/keys)), for web
-  search and topic tracking. Restrict it to your server's IP if you can.
+  search and scheduled tasks. Restrict it to your server's IP if you can.
 - Optional: **Guardian** Open Platform key (free), SMTP credentials (use an
   app password that can only send), a Discord webhook URL.
 
@@ -98,10 +118,11 @@ Keys you need:
 ```
 news-feed [--config PATH] <command> [--dry-run]
 
+run            Collect, then run whatever tasks and digest are due
 collect        Fetch feeds and APIs into the local database
-topics         Check tracked topics that are due
-digest         Write and send the digest, with pending topic updates
-run            collect, then topics, then digest
+tasks          Run the scheduled tasks that are due
+task NAME      Run one task now, whatever its schedule
+digest         Write and send the digest now, with pending task results
 spend          Show this month's spend against the [budget] cap
 check-config   Validate the config and print a summary (no secrets)
 ```
@@ -130,7 +151,11 @@ billing settings.
 ## Running on a schedule
 
 See `deploy/news-feed.service` and `deploy/news-feed.timer` for a hardened
-systemd setup that runs twice a day.
+systemd setup. The timer runs `news-feed run` hourly: it collects every time,
+and runs tasks and the digest only when their schedules (in the configured
+`timezone`) say they are due. When nothing is due, no model or billing calls
+are made. The digest goes out at 06:30 and 18:30 unless `[digest] schedule`
+says otherwise.
 
 ## Sources
 
