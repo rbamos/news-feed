@@ -248,6 +248,25 @@ pub fn render(
     })
 }
 
+/// A short message of our own (not model text), such as the spend-cap notice.
+pub fn notice(subject: &str, body: &str) -> Rendered {
+    Rendered {
+        subject: subject.to_string(),
+        text: format!("{subject}\n\n{body}\n"),
+        html: format!(
+            "<!DOCTYPE html><html><body style=\"font-family: sans-serif; max-width: 680px; margin: auto;\">\
+             <h1 style=\"font-size: 1.3em;\">{}</h1><p>{}</p></body></html>",
+            escape_html(subject),
+            escape_html(body)
+        ),
+        discord: vec![format!(
+            "**{}**\n{}",
+            escape_discord(subject),
+            escape_discord(body)
+        )],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

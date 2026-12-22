@@ -89,6 +89,21 @@ CREATE TABLE IF NOT EXISTS topics (
     last_checked INTEGER NOT NULL,
     notes        TEXT NOT NULL DEFAULT ''
 );
+-- What this program spent, as it recorded it (USD).
+CREATE TABLE IF NOT EXISTS spend (
+    id       INTEGER PRIMARY KEY,
+    ts       INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    usd      REAL NOT NULL,
+    note     TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS spend_ts ON spend(provider, ts);
+
+CREATE TABLE IF NOT EXISTS kv (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS topic_updates (
     id        INTEGER PRIMARY KEY,
     topic     TEXT NOT NULL,
@@ -319,6 +334,39 @@ impl Db {
         Ok(())
     }
 
+    pub fn record_spend(&self, ts: i64, provider: &str, usd: f64, note: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO spend (ts, provider, usd, note) VALUES (?1, ?2, ?3, ?4)",
+            params![ts, provider, usd, note],
+        )?;
+        Ok(())
+    }
+
+    /// USD recorded for a provider at or after `since`.
+    pub fn spend_since(&self, provider: &str, since: i64) -> Result<f64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(usd), 0.0) FROM spend WHERE provider = ?1 AND ts >= ?2",
+            params![provider, since],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO kv (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn last_digest_time(&self) -> Result<Option<i64>> {
         Ok(self
             .conn
@@ -436,6 +484,20 @@ mod tests {
         assert_eq!(pending.len(), 1);
         db.mark_topic_updates_delivered(&[pending[0].0]).unwrap();
         assert!(db.pending_topic_updates().unwrap().is_empty());
+    }
+
+    #[test]
+    fn spend_ledger_sums_by_provider_and_time() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.spend_since("kagi", 0).unwrap(), 0.0);
+        db.record_spend(10, "kagi", 0.5, "old").unwrap();
+        db.record_spend(100, "kagi", 0.25, "new").unwrap();
+        db.record_spend(100, "deepinfra", 2.0, "").unwrap();
+        assert_eq!(db.spend_since("kagi", 50).unwrap(), 0.25);
+        assert_eq!(db.spend_since("deepinfra", 0).unwrap(), 2.0);
+        db.set_kv("k", "a").unwrap();
+        db.set_kv("k", "b").unwrap();
+        assert_eq!(db.get_kv("k").unwrap().as_deref(), Some("b"));
     }
 
     #[test]

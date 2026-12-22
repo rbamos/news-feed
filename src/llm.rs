@@ -1,5 +1,6 @@
 //! Minimal client for an OpenAI-compatible chat completions API (DeepInfra by default).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -7,6 +8,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::budget::{DEEPINFRA, Meter};
 use crate::config::Llm;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -113,6 +115,7 @@ pub struct OpenAiCompatible {
     model: String,
     max_tokens: u32,
     temperature: Option<f32>,
+    meter: Arc<Meter>,
 }
 
 #[derive(Serialize)]
@@ -131,6 +134,19 @@ struct Request<'a> {
 #[derive(Deserialize)]
 struct Response {
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<Usage>,
+}
+
+#[derive(Deserialize, Default)]
+struct Usage {
+    /// USD. DeepInfra reports this per response; other providers may not.
+    #[serde(default)]
+    estimated_cost: Option<f64>,
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
 }
 
 #[derive(Deserialize)]
@@ -140,7 +156,7 @@ struct Choice {
 }
 
 impl OpenAiCompatible {
-    pub fn new(config: &Llm) -> Result<OpenAiCompatible> {
+    pub fn new(config: &Llm, meter: Arc<Meter>) -> Result<OpenAiCompatible> {
         let mut auth = HeaderValue::from_str(&format!("Bearer {}", config.api_key.expose()))
             .map_err(|_| anyhow!("llm.api_key contains characters not allowed in a header"))?;
         auth.set_sensitive(true);
@@ -158,6 +174,7 @@ impl OpenAiCompatible {
             model: config.model.clone(),
             max_tokens: config.max_tokens,
             temperature: config.temperature,
+            meter,
         })
     }
 }
@@ -181,6 +198,17 @@ impl ChatModel for OpenAiCompatible {
                         .json()
                         .await
                         .map_err(|e| anyhow!("unreadable LLM response: {}", e.without_url()))?;
+                    let usage = body.usage.unwrap_or_default();
+                    if let Some(cost) = usage.estimated_cost {
+                        self.meter.add(
+                            DEEPINFRA,
+                            cost,
+                            format!(
+                                "{} in/{} out tokens",
+                                usage.prompt_tokens, usage.completion_tokens
+                            ),
+                        );
+                    }
                     let choice = body
                         .choices
                         .into_iter()
@@ -217,6 +245,21 @@ impl ChatModel for OpenAiCompatible {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_reported_cost() {
+        let raw = r#"{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"estimated_cost":0.0021}}"#;
+        let r: Response = serde_json::from_str(raw).unwrap();
+        assert_eq!(r.usage.unwrap().estimated_cost, Some(0.0021));
+        let bare = r#"{"choices":[]}"#;
+        assert!(
+            serde_json::from_str::<Response>(bare)
+                .unwrap()
+                .usage
+                .is_none()
+        );
+    }
 
     #[test]
     fn deserializes_tool_call_reply() {

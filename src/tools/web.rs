@@ -7,10 +7,12 @@
 //! Searches and reads are counted against a per-run budget.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::budget::{KAGI, KagiPrices, Meter};
 use crate::db::{Db, NewArticle};
 use crate::fetch::host_of;
 use crate::harness::{Step, err, ok};
@@ -30,6 +32,8 @@ pub struct Web<'a, S> {
     pub searches_left: u32,
     pub reads_left: u32,
     readable: HashSet<i64>,
+    meter: Arc<Meter>,
+    prices: KagiPrices,
 }
 
 #[derive(Deserialize)]
@@ -56,7 +60,16 @@ impl<'a, S: SearchBackend> Web<'a, S> {
             searches_left: searches,
             reads_left: reads,
             readable: HashSet::new(),
+            meter: Meter::unlimited(),
+            prices: KagiPrices::default(),
         }
+    }
+
+    /// Counts each Kagi call against the monthly budget at these prices.
+    pub fn metered(mut self, meter: Arc<Meter>, prices: KagiPrices) -> Self {
+        self.meter = meter;
+        self.prices = prices;
+        self
     }
 
     pub fn defs(&self) -> Vec<ToolDef> {
@@ -115,6 +128,9 @@ impl<'a, S: SearchBackend> Web<'a, S> {
         if self.searches_left == 0 {
             return err("no web searches left in this run; work with what you have");
         }
+        if self.meter.exhausted() {
+            return err("the monthly spend cap is reached; no more web searches");
+        }
         self.searches_left -= 1;
         let request = SearchRequest {
             query: query.to_string(),
@@ -126,6 +142,7 @@ impl<'a, S: SearchBackend> Web<'a, S> {
             Ok(r) => r,
             Err(e) => return err(format!("search failed: {e}")),
         };
+        self.meter.add(KAGI, self.prices.per_search, "search");
         let mut out = Vec::new();
         for result in results {
             let Some(url) = web_link(&result.url) else {
@@ -175,9 +192,13 @@ impl<'a, S: SearchBackend> Web<'a, S> {
             if self.reads_left == 0 {
                 return err("no page reads left in this run; work with the snippets");
             }
+            if self.meter.exhausted() {
+                return err("the monthly spend cap is reached; no more page reads");
+            }
             self.reads_left -= 1;
             match self.backend.extract(&article.url).await {
                 Ok(markdown) => {
+                    self.meter.add(KAGI, self.prices.per_page, "extract");
                     let text = truncate(&markdown, MAX_TEXT_CHARS);
                     if let Err(e) = self.db.set_body(a.id, &text) {
                         return err(format!("could not store page: {e}"));
@@ -320,6 +341,26 @@ mod tests {
         text_of(web.call("read_web_page", r#"{"id":1}"#).await);
         let over = text_of(web.call("read_web_page", r#"{"id":2}"#).await);
         assert!(over.contains("no page reads left"));
+    }
+
+    #[tokio::test]
+    async fn kagi_calls_are_metered_and_stop_at_the_cap() {
+        let db = Db::open_in_memory().unwrap();
+        let kagi = FakeKagi::new(vec![("https://a.test/1", "A", "s")]);
+        let meter = Meter::with_remaining(0.02);
+        let prices = KagiPrices {
+            per_search: 0.012,
+            per_page: 0.004,
+        };
+        let mut web = Web::new(&kagi, &db, 100, 5, 5).metered(meter.clone(), prices);
+        text_of(web.call("web_search", r#"{"query":"one"}"#).await);
+        text_of(web.call("read_web_page", r#"{"id":1}"#).await);
+        assert!((meter.used() - 0.016).abs() < 1e-9);
+        text_of(web.call("web_search", r#"{"query":"two"}"#).await);
+        assert!(meter.exhausted());
+        let refused = text_of(web.call("web_search", r#"{"query":"three"}"#).await);
+        assert!(refused.contains("spend cap"));
+        assert_eq!(kagi.queries.borrow().len(), 2);
     }
 
     #[tokio::test]

@@ -6,10 +6,12 @@
 //! It keeps the whole transcript so every run can be audited afterwards.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use serde_json::json;
 
+use crate::budget::Meter;
 use crate::llm::{ChatModel, Message, ToolDef};
 
 /// What a tool call produced.
@@ -42,6 +44,8 @@ pub struct Limits {
     pub max_calls_per_turn: usize,
     /// Replies without a tool call that are answered with a reminder before giving up.
     pub max_nudges: u32,
+    /// Stops the run before the next model call once the spend cap is used up.
+    pub meter: Option<Arc<Meter>>,
 }
 
 impl Limits {
@@ -50,6 +54,7 @@ impl Limits {
             max_turns: max_turns.max(2),
             max_calls_per_turn: 8,
             max_nudges: 2,
+            meter: None,
         }
     }
 }
@@ -87,6 +92,9 @@ async fn drive<M: ChatModel, B: Toolbox>(
             messages.push(Message::user(format!(
                 "You are nearly out of turns. Call {submit} now with what you have."
             )));
+        }
+        if limits.meter.as_ref().is_some_and(|m| m.exhausted()) {
+            return Err(anyhow!("the monthly spend cap was reached during the run"));
         }
         let reply = model.chat(messages, &tools).await?;
         let mut message = reply.message;
@@ -308,6 +316,26 @@ mod tests {
                 .contains("no result after 4 turns")
         );
         assert!(script.last_sent(2).contains("nearly out of turns"));
+    }
+
+    #[tokio::test]
+    async fn stops_when_the_spend_cap_is_used_up() {
+        let meter = crate::budget::Meter::with_remaining(0.01);
+        let script = Script::new(vec![
+            call("1", "echo", json!({"x": 1})),
+            call("2", "echo", json!({"x": 2})),
+        ]);
+        let mut tb = Echo { calls: 0 };
+        let mut limits = Limits::new(6);
+        limits.meter = Some(meter.clone());
+        // Simulate the first reply costing the whole remaining budget.
+        meter.add(crate::budget::DEEPINFRA, 0.02, "reply");
+        let out = run(&script, &mut tb, "sys", "go".into(), &limits).await;
+        assert!(out.result.unwrap_err().to_string().contains("spend cap"));
+        assert!(
+            script.seen.borrow().is_empty(),
+            "no model call once exhausted"
+        );
     }
 
     #[tokio::test]

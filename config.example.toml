@@ -17,6 +17,9 @@ model = "deepseek-ai/DeepSeek-V4.1-Flash"
 # max_turns = 16          # hard limit on agent turns per run
 # max_tokens = 8000       # per model reply
 # temperature = 0.3
+# The spend cap reads this month's total from DeepInfra's billing API, which
+# needs the billing:read scope. Give api_key that scope, or set a separate key here.
+# billing_api_key = "A_DEEPINFRA_KEY_WITH_BILLING_READ"
 
 [kagi]
 # Web search and page reading for the agents. Leave this section out and the
@@ -25,6 +28,22 @@ model = "deepseek-ai/DeepSeek-V4.1-Flash"
 api_key = "YOUR_KAGI_API_KEY"
 # max_searches = 10       # per agent run; Kagi bills per search
 # max_reads = 6           # pages read through Kagi's extract API, per agent run
+
+[budget]
+# Most to spend per calendar month (UTC) across DeepInfra and Kagi, in USD.
+# When it is reached, agents pause until next month (collection continues)
+# and you get one notice. If DeepInfra's billing API cannot be read, agents
+# do not run (fail closed).
+monthly_usd = 20.0
+# reserve_usd = 0.25      # agents do not start with less than this left
+# Kagi has no usage API, so news-feed counts its own calls at these prices.
+# Check https://kagi.com/api/pricing (December 2026: $12 per 1,000 searches,
+# $4 per 1,000 extracted pages).
+kagi_usd_per_search = 0.012
+kagi_usd_per_page = 0.004
+# This cap is enforced by news-feed itself. Also set the caps the providers
+# enforce: a monthly limit on the DeepInfra API key, and a usage limit in
+# Kagi's API billing settings.
 
 [digest]
 # Most important first. The agent ranks and follows up on stories using these.

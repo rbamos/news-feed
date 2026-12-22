@@ -5,10 +5,12 @@
 //!   topics              check tracked topics that are due
 //!   digest [--dry-run]  write and send the digest (with pending topic updates)
 //!   run [--dry-run]     collect, topics, digest
+//!   spend               show this month's spend against the [budget] cap
 //!   check-config        validate the config and print a summary (no secrets)
 //!
 //! Options: --config PATH (default ~/.config/news-feed/config.toml)
 
+mod budget;
 mod clock;
 mod config;
 mod db;
@@ -26,10 +28,12 @@ mod tools;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
+use crate::budget::{Gate, KagiPrices, Meter};
 use crate::config::Config;
 use crate::db::Db;
 use crate::harness::{Limits, Outcome};
@@ -159,36 +163,76 @@ async fn collect(config: &Config, db: &Db) -> Result<()> {
     Ok(())
 }
 
-async fn check_topics(
-    config: &Config,
-    db: &Db,
-    dir: &Path,
-    model: &OpenAiCompatible,
-) -> Result<()> {
+/// What agent runs share: the model client and the spend meter.
+struct Agents {
+    model: OpenAiCompatible,
+    meter: Arc<Meter>,
+    prices: KagiPrices,
+}
+
+impl Agents {
+    fn new(config: &Config, meter: Arc<Meter>) -> Result<Agents> {
+        Ok(Agents {
+            model: OpenAiCompatible::new(&config.llm, meter.clone())?,
+            prices: KagiPrices::from_config(config.budget.as_ref()),
+            meter,
+        })
+    }
+
+    fn limits(&self, config: &Config) -> Limits {
+        let mut limits = Limits::new(config.llm.max_turns);
+        limits.meter = Some(self.meter.clone());
+        limits
+    }
+
+    /// Whether enough budget is left to start another agent run.
+    fn can_start(&self, config: &Config) -> bool {
+        match (self.meter.left(), &config.budget) {
+            (Some(left), Some(budget)) => left >= budget.reserve_usd,
+            _ => true,
+        }
+    }
+}
+
+async fn check_topics(config: &Config, db: &Db, dir: &Path, agents: &Agents) -> Result<()> {
     let Some(kagi_config) = &config.kagi else {
         return Ok(());
     };
     let kagi = KagiClient::new(kagi_config)?;
-    let limits = Limits::new(config.llm.max_turns);
+    let limits = agents.limits(config);
     for topic in &config.topics {
         let state = db.topic_state(&topic.name)?;
         let t = now();
         if !topics::is_due(topic, state.as_ref().map(|s| s.0), t) {
             continue;
         }
+        if !agents.can_start(config) {
+            eprintln!("monthly spend cap nearly reached; skipping the remaining topics");
+            break;
+        }
         eprintln!("topic {:?}: checking", topic.name);
+        let web = Web::new(
+            &kagi,
+            db,
+            t,
+            kagi_config.max_searches,
+            kagi_config.max_reads,
+        )
+        .metered(agents.meter.clone(), agents.prices);
         let mut task = TopicTask {
             archive: Archive { db, now: t },
-            web: Web::new(
-                &kagi,
-                db,
-                t,
-                kagi_config.max_searches,
-                kagi_config.max_reads,
-            ),
+            web,
         };
         let opening = topics::opening_message(topic, state, &today());
-        let outcome = harness::run(model, &mut task, topics::SYSTEM_PROMPT, opening, &limits).await;
+        let outcome = harness::run(
+            &agents.model,
+            &mut task,
+            topics::SYSTEM_PROMPT,
+            opening,
+            &limits,
+        )
+        .await;
+        agents.meter.flush(db, now())?;
         save_transcript(dir, &format!("topic-{}", topic.name), &outcome);
         match outcome.result {
             Ok(report) => {
@@ -212,11 +256,39 @@ async fn check_topics(
     Ok(())
 }
 
+/// Sends to every configured channel. Returns whether anything was sent;
+/// with no channel configured, prints instead.
+async fn deliver_all(config: &Config, rendered: &render::Rendered) -> Result<()> {
+    let channels = &config.delivery;
+    if channels.email.is_none() && channels.discord.is_none() {
+        eprintln!("no delivery configured; printing instead");
+        println!("{}", rendered.text);
+        return Ok(());
+    }
+    let mut delivered = false;
+    if let Some(email) = &channels.email {
+        match deliver::email(email, rendered).await {
+            Ok(()) => delivered = true,
+            Err(e) => eprintln!("email delivery failed: {e:#}"),
+        }
+    }
+    if let Some(discord) = &channels.discord {
+        match deliver::discord(discord, rendered).await {
+            Ok(()) => delivered = true,
+            Err(e) => eprintln!("Discord delivery failed: {e:#}"),
+        }
+    }
+    if !delivered {
+        bail!("every delivery channel failed");
+    }
+    Ok(())
+}
+
 async fn run_digest(
     config: &Config,
     db: &Db,
     dir: &Path,
-    model: &OpenAiCompatible,
+    agents: &Agents,
     dry_run: bool,
 ) -> Result<()> {
     let t = now();
@@ -243,11 +315,19 @@ async fn run_digest(
     }
 
     let mut digest_result = None;
-    if !listed.is_empty() {
+    if !listed.is_empty() && !agents.can_start(config) {
+        eprintln!("monthly spend cap nearly reached; skipping the digest agent");
+        if updates.is_empty() {
+            return Ok(());
+        }
+    } else if !listed.is_empty() {
         eprintln!("digest: {} new articles", listed.len());
         let kagi = config.kagi.as_ref().map(KagiClient::new).transpose()?;
         let web = match (&kagi, &config.kagi) {
-            (Some(client), Some(k)) => Some(Web::new(client, db, t, k.max_searches, k.max_reads)),
+            (Some(client), Some(k)) => Some(
+                Web::new(client, db, t, k.max_searches, k.max_reads)
+                    .metered(agents.meter.clone(), agents.prices),
+            ),
             _ => None,
         };
         let has_web = web.is_some();
@@ -263,8 +343,16 @@ async fn run_digest(
             has_web,
             &today(),
         );
-        let limits = Limits::new(config.llm.max_turns);
-        let outcome = harness::run(model, &mut task, digest::SYSTEM_PROMPT, opening, &limits).await;
+        let limits = agents.limits(config);
+        let outcome = harness::run(
+            &agents.model,
+            &mut task,
+            digest::SYSTEM_PROMPT,
+            opening,
+            &limits,
+        )
+        .await;
+        agents.meter.flush(db, now())?;
         save_transcript(dir, "digest", &outcome);
         match outcome.result {
             Ok(d) => digest_result = Some(d),
@@ -276,33 +364,11 @@ async fn run_digest(
     }
 
     let rendered = render::render(digest_result.as_ref(), &updates, db, &today())?;
-    let channels = &config.delivery;
-    if dry_run || (channels.email.is_none() && channels.discord.is_none()) {
-        if !dry_run {
-            eprintln!("no delivery configured; printing instead");
-        }
+    if dry_run {
         println!("{}", rendered.text);
-        if dry_run {
-            return Ok(());
-        }
+        return Ok(());
     }
-    let mut delivered = false;
-    if let Some(email) = &channels.email {
-        match deliver::email(email, &rendered).await {
-            Ok(()) => delivered = true,
-            Err(e) => eprintln!("email delivery failed: {e:#}"),
-        }
-    }
-    if let Some(discord) = &channels.discord {
-        match deliver::discord(discord, &rendered).await {
-            Ok(()) => delivered = true,
-            Err(e) => eprintln!("Discord delivery failed: {e:#}"),
-        }
-    }
-    let printed_only = channels.email.is_none() && channels.discord.is_none();
-    if !delivered && !printed_only {
-        bail!("every delivery channel failed");
-    }
+    deliver_all(config, &rendered).await?;
     if let Some(d) = &digest_result {
         db.record_digest(&serde_json::to_string(d)?, t)?;
     }
@@ -311,7 +377,69 @@ async fn run_digest(
     Ok(())
 }
 
+/// Tells the reader, once per month, that agents are paused by the spend cap.
+async fn notify_cap_reached(
+    config: &Config,
+    db: &Db,
+    status: &budget::Status,
+    dry_run: bool,
+) -> Result<()> {
+    let month = clock::format(now(), "%Y-%m").unwrap_or_default();
+    eprintln!(
+        "monthly spend cap reached: ${:.2} of ${:.2}; agents paused until next month",
+        status.spent(),
+        status.cap
+    );
+    if dry_run || db.get_kv("cap_notice_month")?.as_deref() == Some(month.as_str()) {
+        return Ok(());
+    }
+    let text = format!(
+        "news-feed has spent ${:.2} of its ${:.2} monthly cap, so digests and topic checks are \
+         paused until next month (UTC). Collection continues, and pending topic updates will be \
+         sent with the next digest. To change the cap, edit [budget] in the config.",
+        status.spent(),
+        status.cap
+    );
+    let rendered = render::notice("News digest paused: monthly spend cap reached", &text);
+    deliver_all(config, &rendered).await?;
+    db.set_kv("cap_notice_month", &month)?;
+    Ok(())
+}
+
+async fn print_spend(config: &Config, db: &Db) -> Result<()> {
+    let Some(b) = &config.budget else {
+        println!("no [budget] set: spending is not capped");
+        println!(
+            "  recorded this month: DeepInfra ${:.2}, Kagi ${:.2}",
+            db.spend_since(budget::DEEPINFRA, budget::month_start(now()))?,
+            db.spend_since(budget::KAGI, budget::month_start(now()))?
+        );
+        return Ok(());
+    };
+    let status = budget::status(config, b, db, now()).await?;
+    println!("spend this month (UTC):");
+    match status.deepinfra_api {
+        Some(api) => println!(
+            "  DeepInfra: ${api:.2} per its billing API, ${:.2} recorded here",
+            status.deepinfra_recorded
+        ),
+        None => println!(
+            "  LLM:       ${:.2} recorded here (no billing API for this provider)",
+            status.deepinfra_recorded
+        ),
+    }
+    println!("  Kagi:      ${:.2} recorded here", status.kagi_recorded);
+    println!(
+        "  total:     ${:.2} of ${:.2} cap (agents stop with ${:.2} left)",
+        status.spent(),
+        status.cap,
+        b.reserve_usd
+    );
+    Ok(())
+}
+
 fn print_summary(config: &Config) -> Result<()> {
+    let yes_no = |b: bool| if b { "yes" } else { "no" };
     println!("config OK");
     println!("  database:   {}", config.database_path()?.display());
     println!(
@@ -319,14 +447,7 @@ fn print_summary(config: &Config) -> Result<()> {
         config.llm.model, config.llm.base_url
     );
     println!("  feeds:      {}", config.feeds.len());
-    println!(
-        "  guardian:   {}",
-        if config.guardian.is_some() {
-            "yes"
-        } else {
-            "no"
-        }
-    );
+    println!("  guardian:   {}", yes_no(config.guardian.is_some()));
     println!(
         "  kagi:       {}",
         if config.kagi.is_some() {
@@ -337,20 +458,49 @@ fn print_summary(config: &Config) -> Result<()> {
     );
     println!("  topics:     {}", config.topics.len());
     println!("  interests:  {}", config.digest.interests.len());
+    match &config.budget {
+        Some(b) => println!("  budget:     ${:.2}/month", b.monthly_usd),
+        None => println!("  budget:     none (spending is not capped)"),
+    }
+    let mut channels = Vec::new();
+    if config.delivery.email.is_some() {
+        channels.push("email");
+    }
+    if config.delivery.discord.is_some() {
+        channels.push("discord");
+    }
     println!(
-        "  delivery:   {}{}",
-        if config.delivery.email.is_some() {
-            "email "
+        "  delivery:   {}",
+        if channels.is_empty() {
+            "none (prints to stdout)".to_string()
         } else {
-            ""
-        },
-        if config.delivery.discord.is_some() {
-            "discord"
-        } else {
-            ""
+            channels.join(", ")
         }
     );
     Ok(())
+}
+
+/// Runs the agent steps, if the spend cap allows.
+async fn run_agents(
+    config: &Config,
+    db: &Db,
+    dir: &Path,
+    command: &str,
+    dry_run: bool,
+) -> Result<()> {
+    match budget::gate(config, db, now()).await? {
+        Gate::CapReached(status) => notify_cap_reached(config, db, &status, dry_run).await,
+        Gate::Open(meter) => {
+            let agents = Agents::new(config, meter)?;
+            if command != "digest" {
+                check_topics(config, db, dir, &agents).await?;
+            }
+            if command != "topics" {
+                run_digest(config, db, dir, &agents, dry_run).await?;
+            }
+            Ok(())
+        }
+    }
 }
 
 #[tokio::main]
@@ -361,15 +511,13 @@ async fn main() -> Result<()> {
         return print_summary(&config);
     }
     let (db, dir) = open_db(&config)?;
-    let model = OpenAiCompatible::new(&config.llm)?;
     match args.command.as_str() {
         "collect" => collect(&config, &db).await,
-        "topics" => check_topics(&config, &db, &dir, &model).await,
-        "digest" => run_digest(&config, &db, &dir, &model, args.dry_run).await,
+        "spend" => print_spend(&config, &db).await,
+        "topics" | "digest" => run_agents(&config, &db, &dir, &args.command, args.dry_run).await,
         "run" => {
             collect(&config, &db).await?;
-            check_topics(&config, &db, &dir, &model).await?;
-            let result = run_digest(&config, &db, &dir, &model, args.dry_run).await;
+            let result = run_agents(&config, &db, &dir, "run", args.dry_run).await;
             prune_transcripts(&dir, config.storage.retention_days.unwrap_or(30));
             result
         }

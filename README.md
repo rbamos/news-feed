@@ -85,7 +85,9 @@ $EDITOR ~/.config/news-feed/config.toml   # keys, interests, topics, feeds, deli
 Keys you need:
 
 - **DeepInfra** API key ([deepinfra.com](https://deepinfra.com)). Pick a model
-  that supports tool calling.
+  that supports tool calling. For the spend cap, the key also needs the
+  `billing:read` scope (or set a separate `billing_api_key`). Set a monthly
+  spending limit on the key in DeepInfra's dashboard as a backstop.
 - **Kagi** API key ([kagi.com/api/keys](https://kagi.com/api/keys)), for web
   search and topic tracking. Restrict it to your server's IP if you can.
 - Optional: **Guardian** Open Platform key (free), SMTP credentials (use an
@@ -100,8 +102,30 @@ collect        Fetch feeds and APIs into the local database
 topics         Check tracked topics that are due
 digest         Write and send the digest, with pending topic updates
 run            collect, then topics, then digest
+spend          Show this month's spend against the [budget] cap
 check-config   Validate the config and print a summary (no secrets)
 ```
+
+## Spend cap
+
+With a `[budget]` section, news-feed keeps monthly spend under a cap:
+
+- **DeepInfra:** this month's total comes from its billing API
+  (`/payment/usage`, needs the `billing:read` scope), checked against the
+  cost DeepInfra reports with each reply. The higher of the two counts, since
+  the billing total can lag behind.
+- **Kagi:** its API reports no usage, so news-feed counts its own searches
+  and page reads at the prices in the config.
+- **Before agents run:** if less than `reserve_usd` is left, agents pause
+  until next month and you get one notice. Collection keeps running.
+- **During a run:** Kagi calls and model replies are counted as they happen,
+  and the run stops when the budget is used up.
+- **If DeepInfra's billing API can't be read,** agents don't run (fail closed).
+
+`news-feed spend` shows where the month stands. This cap is enforced by
+news-feed itself, so also set the limits the providers enforce: a monthly
+spending limit on the DeepInfra API key, and a usage limit in Kagi's API
+billing settings.
 
 ## Running on a schedule
 

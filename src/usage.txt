@@ -7,6 +7,7 @@ Commands:
   topics         Check tracked topics that are due
   digest         Write and send the digest, with pending topic updates
   run            collect, then topics, then digest
+  spend          Show this month's spend against the [budget] cap
   check-config   Validate the config and print a summary (no secrets)
 
 Options:

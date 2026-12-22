@@ -45,6 +45,8 @@ pub struct Config {
     pub digest: Digest,
     #[serde(default)]
     pub topics: Vec<Topic>,
+    /// Monthly spend cap across the LLM and Kagi.
+    pub budget: Option<Budget>,
     #[serde(default)]
     pub delivery: Delivery,
 }
@@ -110,6 +112,27 @@ pub struct Llm {
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     pub temperature: Option<f32>,
+    /// Key used only to read this month's spend from DeepInfra's billing API
+    /// (needs the `billing:read` scope). Defaults to `api_key`.
+    pub billing_api_key: Option<Secret>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    /// Most to spend per calendar month (UTC), in USD, across the LLM and Kagi.
+    pub monthly_usd: f64,
+    /// Agents do not start with less than this left.
+    #[serde(default = "default_reserve")]
+    pub reserve_usd: f64,
+    /// Kagi reports no usage through its API, so news-feed counts its own
+    /// calls at these prices (see https://kagi.com/api/pricing).
+    pub kagi_usd_per_search: Option<f64>,
+    pub kagi_usd_per_page: Option<f64>,
+}
+
+fn default_reserve() -> f64 {
+    0.25
 }
 
 fn default_llm_base() -> String {
@@ -259,6 +282,26 @@ impl Config {
                 bail!("delivery.discord.webhook_url must be an https://discord.com webhook");
             }
         }
+        if let Some(b) = &self.budget {
+            let amounts = [
+                Some(b.monthly_usd),
+                Some(b.reserve_usd),
+                b.kagi_usd_per_search,
+                b.kagi_usd_per_page,
+            ];
+            if amounts.iter().flatten().any(|v| !v.is_finite() || *v < 0.0) || b.monthly_usd <= 0.0
+            {
+                bail!("[budget] amounts must be positive numbers");
+            }
+            if self.kagi.is_some()
+                && (b.kagi_usd_per_search.is_none() || b.kagi_usd_per_page.is_none())
+            {
+                bail!(
+                    "[budget] needs kagi_usd_per_search and kagi_usd_per_page when [kagi] is set: \
+                     Kagi has no usage API, so news-feed counts its calls at these prices"
+                );
+            }
+        }
         if !self.topics.is_empty() && self.kagi.is_none() {
             bail!("[[topics]] need a [kagi] section: topic checks search the web");
         }
@@ -394,6 +437,29 @@ mod tests {
         let config = Config::parse(include_str!("../config.example.toml")).unwrap();
         assert!(config.kagi.is_some());
         assert!(!config.topics.is_empty());
+    }
+
+    #[test]
+    fn budget_needs_kagi_prices_and_positive_amounts() {
+        let kagi = "\n[kagi]\napi_key = \"k\"\n";
+        let no_prices = format!("{MINIMAL}{kagi}\n[budget]\nmonthly_usd = 10.0\n");
+        assert!(
+            Config::parse(&no_prices)
+                .unwrap_err()
+                .to_string()
+                .contains("kagi_usd_per_search")
+        );
+        let ok = format!(
+            "{MINIMAL}{kagi}\n[budget]\nmonthly_usd = 10.0\nkagi_usd_per_search = 0.012\nkagi_usd_per_page = 0.004\n"
+        );
+        assert_eq!(
+            Config::parse(&ok).unwrap().budget.unwrap().reserve_usd,
+            0.25
+        );
+        let negative = format!("{MINIMAL}\n[budget]\nmonthly_usd = -5.0\n");
+        assert!(Config::parse(&negative).is_err());
+        let nan = format!("{MINIMAL}\n[budget]\nmonthly_usd = nan\n");
+        assert!(Config::parse(&nan).is_err());
     }
 
     #[test]
