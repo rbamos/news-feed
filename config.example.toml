@@ -124,7 +124,17 @@ url = "https://www.bloomberg.com/feeds/markets/news.rss"
 # api_key = "YOUR_GUARDIAN_API_KEY"
 # sections = ["world", "technology", "environment"]
 
-# Delivery. With neither configured, the digest is printed to stdout.
+# Delivery: any of Gmail, SMTP email and Discord, or none (prints to stdout).
+#
+# Gmail through its API, with a token that can only send (README: Gmail).
+# [delivery.gmail]
+# client_id = "YOUR_CLIENT_ID.apps.googleusercontent.com"
+# client_secret = "YOUR_CLIENT_SECRET"
+# refresh_token = "FROM_NEWS_FEED_GMAIL_AUTH"
+# from = "News digest <you.newsfeed@gmail.com>"
+# to = "you@example.com"
+#
+# SMTP, for other providers.
 # [delivery.email]
 # smtp_host = "smtp.example.com"
 # smtp_port = 465

@@ -266,7 +266,14 @@ fn default_max_items() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct Delivery {
     pub email: Option<Email>,
+    pub gmail: Option<Gmail>,
     pub discord: Option<Discord>,
+}
+
+impl Delivery {
+    pub fn is_empty(&self) -> bool {
+        self.email.is_none() && self.gmail.is_none() && self.discord.is_none()
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -288,6 +295,22 @@ pub struct Email {
     pub tls: SmtpTls,
     pub username: String,
     pub password: Secret,
+    pub from: String,
+    pub to: String,
+}
+
+/// Gmail through its API, with a token that can only send. See `news-feed gmail-auth`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gmail {
+    /// From your Google Cloud OAuth client of type "Desktop app".
+    pub client_id: String,
+    /// Google issues desktop clients a secret too; it is required but not
+    /// what protects the account (the refresh token is).
+    pub client_secret: Secret,
+    /// Set after running `news-feed gmail-auth`.
+    pub refresh_token: Option<Secret>,
+    /// The Gmail address you authorized, e.g. "News digest <you.news@gmail.com>".
     pub from: String,
     pub to: String,
 }
@@ -524,6 +547,29 @@ mod tests {
         assert!(err.contains("kagi"), "{err}");
         let bad_schedule = report.replace("weekly mon 09:00", "whenever");
         assert!(Config::parse(&bad_schedule).is_err());
+    }
+
+    #[test]
+    fn gmail_delivery_parses_and_hides_secrets() {
+        let text = format!(
+            "{MINIMAL}\n[delivery.gmail]\nclient_id = \"id.apps.googleusercontent.com\"\n\
+             client_secret = \"cs-SECRET\"\nrefresh_token = \"rt-SECRET\"\n\
+             from = \"a@gmail.com\"\nto = \"b@example.com\"\n"
+        );
+        let config = Config::parse(&text).unwrap();
+        assert!(!config.delivery.is_empty());
+        let debug = format!("{:?}", config.delivery.gmail.unwrap());
+        assert!(!debug.contains("SECRET"), "{debug}");
+        let unauthorized = text.replace("refresh_token = \"rt-SECRET\"\n", "");
+        assert!(
+            Config::parse(&unauthorized)
+                .unwrap()
+                .delivery
+                .gmail
+                .unwrap()
+                .refresh_token
+                .is_none()
+        );
     }
 
     #[test]

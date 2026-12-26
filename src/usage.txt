@@ -11,8 +11,11 @@ Commands:
   digest         Write and send the digest now, with pending task results
   spend          Show this month's spend against the [budget] cap
   check-config   Validate the config and print a summary (no secrets)
+  gmail-auth     One-time: authorize Gmail sending (send-only scope) in a
+                 browser, and print the refresh token for [delivery.gmail]
 
 Options:
   --config PATH  Config file. Default: $NEWS_FEED_CONFIG, the systemd credential
                  "config", or ~/.config/news-feed/config.toml
   --dry-run      Print results instead of sending them, and record nothing
+  --port N       For gmail-auth: listen on 127.0.0.1:N (default: any free port)

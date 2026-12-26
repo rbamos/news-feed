@@ -8,26 +8,34 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde_json::json;
 
-use crate::config::{Discord, Email, SmtpTls};
+use crate::config::{Discord, Email, Gmail, SmtpTls};
 use crate::render::Rendered;
 
-pub async fn email(config: &Email, rendered: &Rendered) -> Result<()> {
-    let from: Mailbox = config
-        .from
+fn message(from: &str, to: &str, what: &str, rendered: &Rendered) -> Result<Message> {
+    let from: Mailbox = from
         .parse()
-        .context("delivery.email.from is not an address")?;
-    let to: Mailbox = config
-        .to
+        .with_context(|| format!("{what}.from is not an address"))?;
+    let to: Mailbox = to
         .parse()
-        .context("delivery.email.to is not an address")?;
-    let message = Message::builder()
+        .with_context(|| format!("{what}.to is not an address"))?;
+    Ok(Message::builder()
         .from(from)
         .to(to)
         .subject(&rendered.subject)
         .multipart(MultiPart::alternative_plain_html(
             rendered.text.clone(),
             rendered.html.clone(),
-        ))?;
+        ))?)
+}
+
+/// Gmail API, send-only token.
+pub async fn gmail(config: &Gmail, rendered: &Rendered) -> Result<()> {
+    let message = message(&config.from, &config.to, "delivery.gmail", rendered)?;
+    crate::gmail::send(config, message).await
+}
+
+pub async fn email(config: &Email, rendered: &Rendered) -> Result<()> {
+    let message = message(&config.from, &config.to, "delivery.email", rendered)?;
     let builder = match config.tls {
         SmtpTls::Implicit => AsyncSmtpTransport::<Tokio1Executor>::relay(&config.smtp_host)?,
         SmtpTls::Starttls => {

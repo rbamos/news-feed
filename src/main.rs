@@ -9,6 +9,7 @@ mod config;
 mod db;
 mod deliver;
 mod fetch;
+mod gmail;
 mod harness;
 mod kagi;
 mod llm;
@@ -48,6 +49,8 @@ struct Args {
     argument: Option<String>,
     config: Option<PathBuf>,
     dry_run: bool,
+    /// For `gmail-auth`: the loopback port (0 picks a free one).
+    port: u16,
 }
 
 fn parse_args() -> Result<Args> {
@@ -55,6 +58,7 @@ fn parse_args() -> Result<Args> {
     let mut argument = None;
     let mut config = None;
     let mut dry_run = false;
+    let mut port = 0;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -62,6 +66,12 @@ fn parse_args() -> Result<Args> {
                 config = Some(PathBuf::from(args.next().context("--config needs a path")?))
             }
             "--dry-run" => dry_run = true,
+            "--port" => {
+                port = args
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .context("--port needs a port number")?
+            }
             "-h" | "--help" => {
                 println!("{}", include_str!("usage.txt"));
                 std::process::exit(0);
@@ -80,6 +90,7 @@ fn parse_args() -> Result<Args> {
         argument,
         config,
         dry_run,
+        port,
     })
 }
 
@@ -252,7 +263,7 @@ const DIGEST_LAST_RUN: &str = "digest_last_run";
 /// Sends to every configured channel; with none configured, prints instead.
 async fn deliver_all(config: &Config, rendered: &render::Rendered) -> Result<()> {
     let channels = &config.delivery;
-    if channels.email.is_none() && channels.discord.is_none() {
+    if channels.is_empty() {
         eprintln!("no delivery configured; printing instead");
         println!("{}", rendered.text);
         return Ok(());
@@ -262,6 +273,12 @@ async fn deliver_all(config: &Config, rendered: &render::Rendered) -> Result<()>
         match deliver::email(email, rendered).await {
             Ok(()) => delivered = true,
             Err(e) => eprintln!("email delivery failed: {e:#}"),
+        }
+    }
+    if let Some(gmail) = &channels.gmail {
+        match deliver::gmail(gmail, rendered).await {
+            Ok(()) => delivered = true,
+            Err(e) => eprintln!("Gmail delivery failed: {e:#}"),
         }
     }
     if let Some(discord) = &channels.discord {
@@ -546,6 +563,13 @@ fn print_summary(config: &Config) -> Result<()> {
     if config.delivery.email.is_some() {
         channels.push("email");
     }
+    if let Some(g) = &config.delivery.gmail {
+        channels.push(if g.refresh_token.is_some() {
+            "gmail"
+        } else {
+            "gmail (not authorized yet: run gmail-auth)"
+        });
+    }
     if config.delivery.discord.is_some() {
         channels.push("discord");
     }
@@ -607,6 +631,12 @@ async fn main() -> Result<()> {
     let config = config::load(args.config)?;
     if args.command == "check-config" {
         return print_summary(&config);
+    }
+    if args.command == "gmail-auth" {
+        let gmail = config.delivery.gmail.as_ref().context(
+            "add a [delivery.gmail] section with client_id, client_secret, from and to first",
+        )?;
+        return gmail::authorize(gmail, args.port).await;
     }
     let (db, dir) = open_db(&config)?;
     let ctx = Ctx {

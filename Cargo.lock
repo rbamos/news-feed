@@ -1014,6 +1014,8 @@ name = "news-feed"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
+ "base64",
  "feed-rs",
  "jiff",
  "lettre",

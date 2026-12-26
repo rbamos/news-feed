@@ -19,7 +19,8 @@ and/or Discord. Built to keep its attack surface small.
 3. **Digest.** An agent reads the articles collected since the last digest,
    ranks them against your interests, searches the web for follow-ups on the
    important stories, and writes the digest.
-4. **Deliver.** By email (SMTP) and/or a Discord webhook. Task results go
+4. **Deliver.** By Gmail (API, send-only token), email (SMTP) and/or a
+   Discord webhook. Task results go
    into the next digest, or out right away with `deliver = "now"`.
 
 Example task:
@@ -43,8 +44,11 @@ default). Web search and page reading go through the Kagi API.
 
 ## Security model
 
-- **No listening services.** Everything is outbound: feeds, APIs, SMTP and
-  the webhook. Nothing on the machine accepts connections.
+- **No listening services.** Everything is outbound: feeds, APIs, SMTP, the
+  Gmail API and the webhook. Nothing on the machine accepts connections. The
+  one exception is the one-time `gmail-auth` setup, which listens on
+  127.0.0.1 only until Google's redirect arrives (at most five minutes) and
+  checks a random state value and PKCE.
 - **Agents can only read.** The agent tools are `search_articles`,
   `get_article`, `web_search`, `read_web_page` and a final submit tool. None
   can write files, run commands or contact anyone. Turns, tool calls per turn,
@@ -110,8 +114,33 @@ Keys you need:
   spending limit on the key in DeepInfra's dashboard as a backstop.
 - **Kagi** API key ([kagi.com/api/keys](https://kagi.com/api/keys)), for web
   search and scheduled tasks. Restrict it to your server's IP if you can.
-- Optional: **Guardian** Open Platform key (free), SMTP credentials (use an
-  app password that can only send), a Discord webhook URL.
+- Optional: **Guardian** Open Platform key (free), Gmail (see below), SMTP
+  credentials for another provider, a Discord webhook URL.
+
+### Gmail
+
+news-feed sends through the Gmail API with a token limited to the
+`gmail.send` scope: it can send as the account but cannot read, change or
+delete mail. (An app password, or SMTP with OAuth, gives full mailbox
+access.) Use a Gmail account made for this, not your personal one.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a
+   project and enable the **Gmail API**.
+2. Under **Google Auth Platform**: set the audience to **External**, add the
+   `gmail.send` scope under Data access, then **publish the app (In
+   production)**. Apps left in Testing get refresh tokens that expire after
+   7 days. You do not need Google's verification for your own use.
+3. Under **Clients**, create an OAuth client of type **Desktop app**, and put
+   its ID and secret in `[delivery.gmail]` along with `from` and `to`.
+4. Run `news-feed gmail-auth`, open the link, sign in as the sending account
+   and continue past the "unverified app" warning (it is your own client).
+   Put the printed `refresh_token` line in `[delivery.gmail]`.
+
+On a machine without a browser, forward a port first
+(`ssh -L 8765:127.0.0.1:8765 server`) and run `news-feed gmail-auth --port 8765`.
+If Google ever revokes the token, sending fails with a message to run
+`gmail-auth` again; revoke it yourself at
+[myaccount.google.com/permissions](https://myaccount.google.com/permissions).
 
 ## Commands
 
