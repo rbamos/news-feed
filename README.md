@@ -157,6 +157,19 @@ and runs tasks and the digest only when their schedules (in the configured
 are made. The digest goes out at 06:30 and 18:30 unless `[digest] schedule`
 says otherwise.
 
+To install or update it (build as yourself first):
+
+```sh
+cargo build --release
+sudo deploy/install.sh ~/.config/news-feed/config.toml            # install; timer off
+sudo systemctl start news-feed.service && journalctl -u news-feed -e   # one test run
+sudo deploy/install.sh ~/.config/news-feed/config.toml --enable   # start the hourly timer
+```
+
+The script checks the config before installing it as `/etc/news-feed/config.toml`
+(root-only), and won't enable the timer while it still has placeholder keys.
+Rerun it after rebuilding or editing the config.
+
 ## Sources
 
 Some sites block automated access (NYT and Bloomberg pages, the Guardian's

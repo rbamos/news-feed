@@ -1,6 +1,6 @@
 # news-feed as a hardened, short-lived systemd service, started by news-feed.timer.
 #
-# Install (as root):
+# Install with deploy/install.sh, which does the following (as root):
 #   install -m 755 target/release/news-feed /usr/local/bin/news-feed
 #   install -d -m 700 /etc/news-feed
 #   install -m 600 your-config.toml /etc/news-feed/config.toml
